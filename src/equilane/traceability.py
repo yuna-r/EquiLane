@@ -43,6 +43,8 @@ _DEFINITION = re.compile(
 
 def _source_index(root, role, evidence):
     """Find declarations only in checkout bytes authenticated by the build."""
+    if "compat" in evidence:
+        raise ValidationError("the official source index requires the direct implementation build")
     base = require_string(evidence["source_root"], "build.source_root")
     if (not base.startswith("/") or "//" in base or ".." in PurePosixPath(base).parts
             or str(PurePosixPath(base)) != base):

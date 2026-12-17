@@ -46,8 +46,12 @@ u8x16 arm_slli_bytes_u8x16(u8x16 v, unsigned imm)
     case 16:
     case 255:
         return zero;
-    default:
-        return v;
+    default: {
+        u8x16 shifted = zero;
+        for (unsigned i = imm; i < 16; ++i)
+            shifted[i] = v[i - imm];
+        return shifted;
+    }
     }
 }
 
@@ -70,8 +74,12 @@ u8x16 arm_srli_bytes_u8x16(u8x16 v, unsigned imm)
     case 16:
     case 255:
         return zero;
-    default:
-        return v;
+    default: {
+        u8x16 shifted = zero;
+        for (unsigned i = imm; i < 16; ++i)
+            shifted[i - imm] = v[i];
+        return shifted;
+    }
     }
 }
 

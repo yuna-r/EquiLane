@@ -198,6 +198,43 @@ elseif(IOITF_BUILD_NATIVE_ADAPTER)
     "only the development portable adapter can be built")
 endif()
 
+# Applications opt in by linking EquiLane::compat. Keep the include path
+# private to consumers so compiling the six backend blocks cannot recurse.
+if(IOITF_NATIVE_TARGET AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_C_COMPILER_ID STREQUAL "Clang")
+  if(TARGET ioitf_intel_official_suite)
+    add_library(equilane_compat INTERFACE)
+  else()
+    string(REPLACE "ioitf_adapter_" "" compat_role "${IOITF_NATIVE_TARGET}")
+    set(compat_objects "ioitf_${compat_role}_official_suite")
+    if(compat_role STREQUAL "openpower")
+      set(compat_options -mcpu=power8 -maltivec -mvsx)
+      target_compile_options(${compat_objects} PRIVATE ${IOITF_STRICT_FP_OPTIONS})
+    else()
+      set(compat_options ${IOITF_NEW_OPTIONS})
+    endif()
+    set_property(TARGET ${compat_objects} PROPERTY POSITION_INDEPENDENT_CODE ON)
+    add_library(equilane_compat STATIC $<TARGET_OBJECTS:${compat_objects}>)
+    target_include_directories(equilane_compat INTERFACE
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/equilane/compat>"
+      "$<INSTALL_INTERFACE:include/equilane/compat>")
+    target_compile_options(equilane_compat INTERFACE ${compat_options})
+    install(DIRECTORY include/equilane/compat DESTINATION include/equilane)
+  endif()
+  target_compile_options(equilane_compat INTERFACE ${IOITF_STRICT_FP_OPTIONS} -ffp-contract=off)
+  target_link_libraries(equilane_compat INTERFACE m)
+  set_target_properties(equilane_compat PROPERTIES EXPORT_NAME compat)
+  add_library(EquiLane::compat ALIAS equilane_compat)
+  install(TARGETS equilane_compat EXPORT EquiLaneTargets ARCHIVE DESTINATION lib)
+  install(EXPORT EquiLaneTargets NAMESPACE EquiLane:: FILE EquiLaneConfig.cmake
+          DESTINATION lib/cmake/EquiLane)
+  if(BUILD_TESTING)
+    add_executable(equilane_compat_example examples/compat/intrinsics.c)
+    target_link_libraries(equilane_compat_example PRIVATE EquiLane::compat)
+    add_test(NAME compat_intrinsics COMMAND equilane_compat_example)
+  endif()
+endif()
+
 if(BUILD_TESTING AND IOITF_BUILD_PORTABLE_ADAPTER)
   add_executable(ioitf_native_selftest
                  tests/native/test_native.c

@@ -97,6 +97,8 @@ def replay_native(
     if isinstance(local_cases, Path):
         local_cases = project_replay_cases(bundle, local_cases, local_isa)
     cases = local_replay_cases(bundle, local_cases)
+    baseline = bundle.baseline_intel if role == "intel" else bundle.baseline_openpower
+    units = baseline.manifest["environment"]["build_units"]
     result = _execute_native(
         input_artifact=bundle.input_artifact,
         cases=cases,
@@ -107,6 +109,7 @@ def replay_native(
         compiler=compiler,
         timeout=timeout,
         jobs=jobs,
+        compat=any(unit["id"] == "adapter.compat" for unit in units),
     )
     validated = validate_result_artifact(
         result.manifest_path,

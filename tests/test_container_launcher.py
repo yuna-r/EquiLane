@@ -29,11 +29,24 @@ elif args[0] == "build":
 elif args[:2] == ["image", "inspect"]:
     print("sha256:mutated-tag")
 elif args[0] == "run":
+    mount = args[args.index("--mount")+1]
+    directory = pathlib.Path(mount.split("src=",1)[1].split(",dst=",1)[0])
     if "capture" in args and os.environ.get("FAIL_CAPTURE") == args[args.index("--target")+1]: sys.exit(125)
     if "compare" in args: sys.exit(int(os.environ.get("COMPARE_CODE", "0")))
+    if "generate-vectors" in args and os.environ.get("FAIL_GENERATE"): sys.exit(2)
+    if "--compat" in args and os.environ.get("FAIL_COMPAT") == args[args.index("--role")+1]: sys.exit(2)
+    if "compare-results" in args:
+        header = "/results/compat/native/intel" in args
+        sys.exit(int(os.environ.get("HEADER_CODE" if header else "CLASSIC_CODE", "0")))
+    if "equilane.compat_examples" in args: sys.exit(int(os.environ.get("EXAMPLE_CODE", "0")))
+    if "equilane.compat_report" in args:
+        code = int(os.environ.get("HEADER_REPORT_CODE", "0"))
+        if code <= 2:
+            (directory/"compat").mkdir(exist_ok=True)
+            (directory/"compat/summary.json").write_text(json.dumps({"exit_code":code}))
+            (directory/"compat/report.html").write_text("compatibility report")
+        sys.exit(code)
     if "report" in args:
-        mount=args[args.index("--mount")+1]
-        directory=pathlib.Path(mount.split("src=",1)[1].split(",dst=",1)[0])
         (directory/"pipeline-summary.json").write_text('{"status":"pass"}')
 else:
     sys.exit(2)
@@ -91,7 +104,8 @@ class ContainerLauncherTests(unittest.TestCase):
                 self.assertIn(f"EQUILANE_INTEL_QEMU={int(expected)}", build)
                 runs = [c for c in calls if c[0] == "run"]
                 intel = [c for c in runs if "run-native" in c and "linux/amd64" in c]
-                self.assertEqual(len(intel), 2)
+                self.assertEqual(len(intel), 3)
+                self.assertEqual(sum("--compat" in c for c in intel), 1)
                 avx = [c for c in runs if "/opt/equilane/10_official_suite/avx" in c]
                 self.assertEqual(len(avx), 4)
                 self.assertEqual({c[c.index("--role")+1] for c in avx if "run-native" in c}, {"intel", "openpower"})
@@ -99,10 +113,13 @@ class ContainerLauncherTests(unittest.TestCase):
                 self.assertTrue(any("compare-results" in c for c in avx))
                 verify = [c for c in runs if "verify-native" in c and "linux/amd64" in c]
                 self.assertEqual(len(verify), 1)
+                examples = [c for c in runs if "equilane.compat_examples" in c and "linux/amd64" in c]
+                self.assertEqual(len(examples), 1)
+                self.assertEqual(sum("equilane.compat_report" in c for c in runs), 1)
                 for command in runs:
                     explicit = expected and command in intel
                     self.assertEqual(emulator in command, explicit)
-                    use_qemu = explicit or (expected and command in verify)
+                    use_qemu = explicit or (expected and (command in verify or command in examples))
                     self.assertEqual("EQUILANE_QEMU_X86_64=1" in command, use_qemu)
                     if use_qemu:
                         self.assertIn("QEMU_CPU=max", command)
@@ -110,6 +127,103 @@ class ContainerLauncherTests(unittest.TestCase):
                         start = command.index(emulator)
                         self.assertEqual(command[start:start+5], [emulator, "/opt/venv/bin/python",
                                                                   "-m", "equilane", "run-native"])
+
+    def test_compat_runs_both_abis_and_applications_with_one_corpus(self):
+        for host in ("aarch64", "riscv64"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as temporary:
+                completed, calls = self._run(Path(temporary), "compat", DOCKER_HOST_ARCH=host,
+                                             EQUILANE_COUNT_PER_CASE="47", EQUILANE_CI_URL="")
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                runs = [c for c in calls if c[0] == "run"]
+                targets = ["intel", "openpower", "arm", "riscv"]
+                if host != "riscv64":
+                    targets.append("riscv-vlen256")
+                self.assertEqual(sum("generate-vectors" in c for c in runs), 1)
+                self.assertEqual(runs[0][-4:], ["--count-per-case", "47", "--output", "/results/vectors"])
+                self.assertEqual(sum("run-native" in c for c in runs), 2 * len(targets))
+                self.assertEqual(sum("equilane.compat_examples" in c for c in runs), len(targets))
+                self.assertEqual(sum("compare-results" in c for c in runs), 2 * (len(targets) - 1))
+                self.assertFalse(any("capture" in c or "report" in c or "--cases" in c for c in runs))
+                for target in targets:
+                    role = target.removesuffix("-vlen256")
+                    for base in ("/results", "/results/compat"):
+                        native = f"{base}/native/{target}"
+                        run = next(c for c in runs if "run-native" in c and native in c)
+                        self.assertEqual("--compat" in run, base.endswith("/compat"))
+                        self.assertEqual(run[run.index("--role")+1], role)
+                        self.assertEqual(run[run.index("--input")+1], "/results/vectors")
+                        self.assertIn(f"sha256:built-{role}", run)
+                        if role != "intel":
+                            compare = next(c for c in runs if "compare-results" in c and native in c)
+                            self.assertEqual(compare[compare.index("--input"):], [
+                                "--input", "/results/vectors", "--intel", f"{base}/native/intel",
+                                "--target", native, "--target-role", role,
+                                "--output", f"{base}/canonical/compare-{target}", "--showcase-report",
+                            ])
+                    example = next(c for c in runs if f"/results/compat/examples/{target}" in c)
+                    self.assertEqual(example[example.index("--role"):], [
+                        "--role", role, "--native", f"/results/compat/native/{target}",
+                        "--output", f"/results/compat/examples/{target}",
+                    ])
+                    self.assertIn(f"sha256:built-{role}", example)
+                    for call in (run, example):
+                        if role == "riscv" and host == "riscv64":
+                            self.assertFalse(any(c.startswith("QEMU_CPU=") for c in call))
+                        elif role == "riscv":
+                            width = "256" if target.endswith("256") else "128"
+                            self.assertIn(f"QEMU_CPU=rva23s64,vlen={width}", call)
+                        elif role == "openpower":
+                            self.assertIn("QEMU_CPU=power9", call)
+                self.assertIn("equilane.compat_report", runs[-1])
+                self.assertEqual("--vlen256" in runs[-1], host != "riscv64")
+
+    def test_all_remains_the_standard_abi_pipeline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            completed, calls = self._run(Path(temporary), "all")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertFalse(any("--compat" in c or "equilane.compat_examples" in c
+                                 or "equilane.compat_report" in c for c in calls))
+            self.assertTrue(any("report" in c and "--canonical" in c for c in calls))
+
+    def test_compat_reports_findings_and_prioritizes_runner_errors(self):
+        for variables, expected in (({"CLASSIC_CODE": "1"}, 1), ({"HEADER_CODE": "1"}, 1),
+                                    ({"HEADER_REPORT_CODE": "1"}, 1),
+                                    ({"HEADER_CODE": "1", "EXAMPLE_CODE": "125"}, 2),
+                                    ({"FAIL_COMPAT": "openpower", "CLASSIC_CODE": "1"}, 2),
+                                    ({"HEADER_REPORT_CODE": "125"}, 2)):
+            with self.subTest(**variables), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                completed, calls = self._run(directory, "compat", **variables)
+                self.assertEqual(completed.returncode, expected, completed.stderr)
+                self.assertIn("equilane.compat_report", calls[-1])
+                self.assertTrue((directory / "results/compat/report.html").is_file())
+                errors = directory / "results/launcher-errors"
+                self.assertEqual(any(errors.glob("*.json")), expected == 2)
+                if "FAIL_COMPAT" in variables:
+                    self.assertTrue((errors / "compat-openpower.json").is_file())
+                    self.assertFalse(any("/results/compat/examples/openpower" in c for c in calls))
+
+    def test_failed_compat_attempt_preserves_old_evidence_outside_the_active_run(self):
+        for failure in ("FAIL_INFO", "FAIL_GENERATE"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                output = directory / "results"
+                files = ["compat/report.html", "compat/summary.json", "compat/examples/intel/examples.json",
+                         "native/intel/intel-results.manifest.json", "vectors/test-vectors.manifest.json"]
+                for name in files + ["avx/keep", "arm/manifest.json"]:
+                    path = output / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("old success")
+                completed, calls = self._run(directory, "compat", **{failure: "1"}, HEADER_REPORT_CODE="2")
+                self.assertEqual(completed.returncode, 2)
+                self.assertFalse(any("run-native" in c for c in calls))
+                self.assertEqual(json.loads((output / "compat/summary.json").read_text())["exit_code"], 2)
+                archive, = (output / "canonical/history").glob("run.*")
+                for name in files:
+                    self.assertEqual((archive / name).read_text(), "old success")
+                    self.assertTrue(not (output / name).exists() or (output / name).read_text() != "old success")
+                for name in ("avx/keep", "arm/manifest.json"):
+                    self.assertEqual((output / name).read_text(), "old success")
 
     def test_verify_native_uses_selected_emulator_for_both_abi_test_processes(self):
         spec = importlib.util.spec_from_file_location("native_suite", ROOT / "docker/native_suite.py")

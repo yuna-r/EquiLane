@@ -115,27 +115,32 @@ def _contract_digest(case, role):
     return sha256_bytes(dump_bytes(payload,newline=True))
 
 
-def build_native(cases: CaseRegistry, role: str, output: Path, *, compiler="clang"):
+def build_native(cases: CaseRegistry, role: str, output: Path, *, compiler="clang", compat=False):
     from .native_codegen import generate_native_suite, native_compile_flags
     root = _root(cases)
     output.mkdir(parents=True, exist_ok=True)
     log = output/"build.log"
     log.write_text("")
-    generated = generate_native_suite(cases, role, output, project_root=root)
+    generated = generate_native_suite(cases, role, output, project_root=root, compat=compat)
     version = _run([compiler,"--version"],log).splitlines()[0]
     if "clang" not in version.lower():
         raise UnsupportedError("the native runner requires Clang with strict floating-point support")
     triple = _run([compiler,"-dumpmachine"],log).strip()
-    options = ["-O2","-std=gnu11","-fPIC","-ffp-model=strict", *native_compile_flags(role),
+    common_options = ["-fPIC", *native_compile_flags(role),
                "-I"+str(root), "-I"+str(root/"include"), "-I"+str(root/"adapters/common")]
+    compat_dir = root / "include/equilane/compat"
     compiler_info = {"name":"clang","target_triple":triple,"version":version}
-    sources = [("adapter.encoded", "adapter", generated),
+    sources = [("adapter.compat" if compat else "adapter.encoded", "adapter", generated),
                ("support.runtime","support",root/"adapters/common/native_suite_runtime.c"),
                ("support.preflight","support",root/"adapters/common/native_preflight.c")]
     sources += [("sut."+block,"sut",root/"10_official_suite"/role/(block+".c"))
                 for block in ("f32x4","f64x2","i8x16","i16x8","i32x4","i64x2")]
     units, objects, source_files = [], [], {}
     for unit_id, kind, source in sources:
+        # Never shadow the compiler headers for the backend or the Intel reference.
+        options = common_options
+        if unit_id == "adapter.compat" and role != "intel":
+            options = [*common_options, "-I"+str(compat_dir)]
         destination = output/(unit_id+".o")
         blob = _run([compiler,*options,"-E","-P",source],log)
         macros_text = _run([compiler,*options,"-dM","-E",source],log)
@@ -154,6 +159,8 @@ def build_native(cases: CaseRegistry, role: str, output: Path, *, compiler="clan
     headers+=list((root/"10_official_suite"/role).glob("*.h"))+[root/"10_official_suite/shortcuts.h",
                                                                 root/"src/equilane/native_codegen.py"]
     for path in headers:
+        if compat_dir in path.parents and (not compat or role == "intel"):
+            continue
         source_files[str(path)]=sha256_bytes(path.read_bytes())
     library = output/("libequilane_"+role+".so")
     link_options=["-shared","-Wl,-z,defs","-lm"]
@@ -170,17 +177,22 @@ def build_native(cases: CaseRegistry, role: str, output: Path, *, compiler="clan
               "case_contract_sha256":{case.id:_contract_digest(case,role) for case in cases if role in case.target_roles},
               "case_operations":{case.id:case.source_path.stem for case in cases if role in case.target_roles},
               "source_root":str(root),"symbol_audit":{"registered":len(symbols),"missing":[]}}
+    if compat:
+        evidence["compat"] = {"caller_sha256": source_files[str(generated)],
+                              "header_mode": "compiler" if role == "intel" else "compat"}
     atomic_write(output/"build-evidence.json",dump_bytes(evidence,newline=True))
     return library,evidence
 
 
-def _load_build(library, cases, role):
+def _load_build(library, cases, role, *, compat=False):
     library=Path(library).resolve()
     try: evidence=json.loads((library.parent/"build-evidence.json").read_bytes())
     except (OSError,ValueError) as exc: raise ValidationError("native library has invalid build evidence") from exc
     if (not isinstance(evidence,dict) or evidence.get("artifact_type")!="equilane.native-build"
         or evidence.get("role")!=role or evidence.get("binary_sha256")!=sha256_bytes(library.read_bytes())):
         raise ValidationError("native library build evidence is missing or does not authenticate this library")
+    if compat != any(unit["id"] == "adapter.compat" for unit in evidence.get("build_units", [])):
+        raise ValidationError("native library does not match the requested intrinsic call path")
     symbols=evidence.get("symbols",{})
     for case in cases:
         if role in case.target_roles and symbols.get(case.id)!=case.data[role]["symbol"]:
@@ -500,7 +512,7 @@ def _clear_run(output, role):
 
 def run_native(*, input_artifact: str | Path | InputArtifact, cases: str | Path | CaseRegistry,
                isa_registry: str | Path | ISARegistry, role: str, output: Path,
-               library=None, compiler="clang", timeout=5.0, jobs=1,
+               library=None, compiler="clang", timeout=5.0, jobs=1, compat=False,
                progress: Callable[[int], None] | None = None) -> NativeRunResult:
     """Stream a validated snapshot and publish a result or a failed attempt."""
     if role not in TARGETS:
@@ -530,9 +542,9 @@ def run_native(*, input_artifact: str | Path | InputArtifact, cases: str | Path 
                 f"native {role} requires Linux/{TARGETS[role].architecture} LP64 little-endian; use its Docker platform"
             )
         if library is None:
-            library, evidence = build_native(cases, role, output / "build", compiler=compiler)
+            library, evidence = build_native(cases, role, output / "build", compiler=compiler, compat=compat)
         else:
-            library, evidence = _load_build(library, cases, role)
+            library, evidence = _load_build(library, cases, role, compat=compat)
         invocation.runner["build_id"] += ":" + evidence["binary_sha256"]
         invocation.build_complete = True
         observation = _preflight(library, output, timeout)

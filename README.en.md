@@ -87,6 +87,63 @@ NaN signs and payloads, signed zero, and other bit-level differences remain visi
 Inspect the port to determine why it does not satisfy the behavior required by the case contract.
 Execution errors, unsupported cases, and invalid inputs are reported separately; first check which outcome occurred.
 
+## Test existing intrinsic calls in an application
+
+The same C source can use Intel header and function names on all four targets.
+
+```c
+#include <xmmintrin.h>
+
+void divide4(float *out, const float *a, const float *b)
+{
+    _mm_storeu_ps(out, _mm_div_ps(_mm_loadu_ps(a), _mm_loadu_ps(b)));
+}
+```
+
+With Clang on Linux, add these two lines to the application's CMake project. Replace `app` with the existing target.
+
+```cmake
+add_subdirectory(path/to/EquiLane equilane-build EXCLUDE_FROM_ALL)
+target_link_libraries(app PRIVATE EquiLane::compat)
+```
+
+Intel uses Clang's own headers. ARM64, OpenPOWER and RISC-V use the
+[compatibility headers](include/equilane/compat) and a static library built from the six native C blocks.
+The supported surface covers the 268 registered SSE/SSE2 operations through
+`xmmintrin.h`, `emmintrin.h` and `immintrin.h`. AVX, inline x86 assembly and architecture detection in applications are outside this scope.
+
+```sh
+./docker/run.sh compat
+```
+
+Search for an intrinsic in `artifacts/docker-compat/compat/report.html`. The report compares direct calls
+with header calls on each CPU, then compares each path with Intel using the same inputs.
+Exit codes are 0 for a match, 1 for differences and 2 for incomplete verification.
+The [shared example](examples/compat/intrinsics.c) tests both header orders at `-O0` and `-O2`.
+Checks include unaligned loads followed by division and a store, and the upper lane of the two-operand `_mm_sqrt_sd`.
+
+For a single target, use `run-native --compat`. The `replay` command selects the original call path from the bundle.
+After a case definition change, run `PYTHONPATH=src python3 -m equilane.compat_headers` from the source root
+to regenerate the header. Add `--check` to detect drift without changing files.
+
+### Compare GCC's PowerPC division headers
+
+GCC 15.2 implements PowerPC [`_mm_div_ps`](https://github.com/gcc-mirror/gcc/blob/releases/gcc-15.2.0/gcc/config/rs6000/xmmintrin.h#L367-L371) and
+[`_mm_div_pd`](https://github.com/gcc-mirror/gcc/blob/releases/gcc-15.2.0/gcc/config/rs6000/emmintrin.h#L309-L313) with vector `/`.
+After `compat` finishes, compile [the division caller](examples/compat/packed_division.c) against the installed
+GCC headers and compare its results with the recorded Intel and EquiLane observations.
+On a host emulating OpenPOWER, run the following command.
+
+```sh
+docker run --rm --platform linux/ppc64le -e QEMU_CPU=power9 \
+  -v "$PWD/artifacts/docker-compat:/results" equilane/ubuntu26.04:openpower \
+  python3 tools/compare_gcc_division.py --directory /results
+```
+
+Open `artifacts/docker-compat/compat/gcc-division/report.html` for instructions, result bits and flags.
+The diagnostic exits with code 1 for differences from Intel. EquiLane adjusts NaN signs and payloads
+after division, so matching division instructions can still produce different final bits.
+
 ## Input counts and execution paths
 
 `all` runs the 268 standard operations and five additional Intel and OpenPOWER operations.
@@ -156,7 +213,7 @@ To run the test stages as well:
 ./docker/run.sh verify
 ```
 
-`verify` adds CMake/CTest for each CPU, Python regressions, browser behavior checks, sanitizers, and cross builds.
+`verify` adds compatibility checks, CMake/CTest for each CPU, Python regressions, browser behavior checks, sanitizers, and cross builds.
 The portable model has known NaN and rounding mismatches. These remain in the results,
 so a completed pipeline can still report a nonconforming overall result.
 

@@ -85,6 +85,63 @@ NaNの符号・payload、signed zeroなどの差も、そのまま比較結果�
 ケース契約が要求する振る舞いを満たしているか、移植実装を確認する必要があります。
 レポートの実行エラー・unsupported・入力不正は別に表示されるので、まずどの種類の結果か確認してください。
 
+## アプリのIntrinsic呼び出しをそのまま検証する
+
+既存のCコードは、次のようにIntelのヘッダー名と関数名を使ったままビルドできます。
+
+```c
+#include <xmmintrin.h>
+
+void divide4(float *out, const float *a, const float *b)
+{
+    _mm_storeu_ps(out, _mm_div_ps(_mm_loadu_ps(a), _mm_loadu_ps(b)));
+}
+```
+
+LinuxのClangで、アプリのCMake設定に次の2行を追加します。下の例ではアプリのターゲット名を `app` としています。
+
+```cmake
+add_subdirectory(path/to/EquiLane equilane-build EXCLUDE_FROM_ALL)
+target_link_libraries(app PRIVATE EquiLane::compat)
+```
+
+IntelではClang標準のヘッダーを使います。ARM64・OpenPOWER・RISC-Vでは
+[互換ヘッダー](include/equilane/compat) と、各CPU向けの6つのC実装をまとめた静的ライブラリを使います。
+`xmmintrin.h`、`emmintrin.h`、`immintrin.h` から標準268操作を呼び出せます。
+範囲は収録済みのSSE/SSE2操作です。AVXや、アプリ内のx86専用アセンブリ、CPU判定による分岐は対象外です。
+
+```sh
+./docker/run.sh compat
+```
+
+結果は `artifacts/docker-compat/compat/report.html` でIntrinsic名から検索できます。
+同じ入力を使い、各CPUで直接呼んだ場合とヘッダー経由の差、さらに各経路でIntelと比較した差をそれぞれ集計します。
+終了コードは一致が0、不一致が1、検証未完了が2です。
+[共通のCサンプル](examples/compat/intrinsics.c) は `-O0` と `-O2`、2種類のヘッダー順で実行し、
+非整列ロード・除算・ストアを組み合わせた結果や、2引数の `_mm_sqrt_sd` の上位レーンも検査します。
+
+個別に実行する場合は `run-native --compat` を指定します。再現バンドルの `replay` は元の呼び出し経路を選びます。
+ケース定義を更新したときは、リポジトリのルートで `PYTHONPATH=src python3 -m equilane.compat_headers` を実行して
+ヘッダーを再生成します。`--check` を付けると差分の有無だけを検査できます。
+
+### GCC付属のPowerPC向け除算も試す
+
+GCC 15.2のPowerPC向け [`_mm_div_ps`](https://github.com/gcc-mirror/gcc/blob/releases/gcc-15.2.0/gcc/config/rs6000/xmmintrin.h#L367-L371) と
+[`_mm_div_pd`](https://github.com/gcc-mirror/gcc/blob/releases/gcc-15.2.0/gcc/config/rs6000/emmintrin.h#L309-L313) は、いずれもベクトルの `/` を使っています。
+`compat` の完了後、[同じ2つの関数を呼ぶCコード](examples/compat/packed_division.c) を
+コンテナのGCC付属ヘッダーでビルドし、保存済みのIntel・EquiLaneの結果と照合できます。
+次はOpenPOWERをエミュレートするホストでの例です。
+
+```sh
+docker run --rm --platform linux/ppc64le -e QEMU_CPU=power9 \
+  -v "$PWD/artifacts/docker-compat:/results" equilane/ubuntu26.04:openpower \
+  python3 tools/compare_gcc_division.py --directory /results
+```
+
+`artifacts/docker-compat/compat/gcc-division/report.html` に、生成命令、戻り値、例外の種類が表示されます。
+Intelとの差があれば終了コードは1です。EquiLaneは除算後にNaNの符号やペイロードを補正しているため、
+同じ除算命令を使っていてもGCCの結果と差が出ることがあります。
+
 ## 何件を、どの経路で調べるか
 
 `all` は、標準268操作とIntel・OpenPOWER用の追加5操作を実行します。
@@ -153,7 +210,7 @@ GitHub ActionsのsmokeではJUnitと失敗時の再現用ファイルを回収�
 ./docker/run.sh verify
 ```
 
-`verify` は、各CPU向けのCMake/CTestと、Python回帰、ブラウザ動作、sanitizer、cross buildを追加します。
+`verify` は、互換ヘッダーの検証、各CPU向けのCMake/CTest、Python回帰、ブラウザ動作、sanitizer、cross buildを追加します。
 portable modelにはNaN・丸め処理の既知の不一致があります。これらも検証結果に残すため、
 工程が動作していても結果全体が不一致になる場合があります。
 

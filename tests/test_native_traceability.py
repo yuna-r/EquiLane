@@ -122,6 +122,26 @@ class NativeTraceabilityTests(unittest.TestCase):
     def test_consistent_trace_authenticates_binary_objects_and_case_input_links(self):
         self.assertEqual(self.validate(), self.trace)
 
+    def test_compatibility_caller_is_required_and_bound_to_the_build(self):
+        source = self.library.parent / "compat-calls.c"
+        source.write_bytes(b"synthetic caller")
+        digest = sha256_bytes(source.read_bytes())
+        self.evidence["source_files"][str(source)] = digest
+        self.evidence["compat"] = {"caller_sha256": digest, "header_mode": "compat"}
+        self.publish()
+        with self.assertRaisesRegex(ValidationError, "mislabels"):
+            self.validate()
+        self.object.rename(self.object.with_name("adapter.compat.o"))
+        for data in (self.evidence, self.manifest["environment"]):
+            data["build_units"][0]["id"] = "adapter.compat"
+        self.manifest["environment"]["case_build_units"][self.case.id] = ["adapter.compat"]
+        self.trace["cases"][self.case.id]["build_units"] = ["adapter.compat"]
+        self.publish()
+        self.assertEqual(self.validate(), self.trace)
+        source.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValidationError, "build.compat"):
+            self.validate()
+
     def test_edited_binary_or_object_file_cannot_retain_verified_trace(self):
         for filename in ("library", "object"):
             with self.subTest(filename=filename):

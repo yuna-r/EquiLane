@@ -125,6 +125,15 @@ class NativeReplayTests(unittest.TestCase):
                  self.assertRaises(RunnerError):
                 replay_native(failure=self.bundle_path, role="intel", output=self.root / "native", local_cases=self.cases)
 
+    def test_replay_selects_the_original_call_path_per_role(self):
+        self.bundle.baseline_openpower.manifest["environment"]["build_units"] = [{"id": "adapter.compat"}]
+        for role in ("intel", "openpower"):
+            with self.subTest(role=role), patch("equilane.native_replay.load_failure_bundle", return_value=self.bundle), \
+                 patch("equilane.native_replay._execute_native", side_effect=RunnerError("stop")) as execute:
+                with self.assertRaisesRegex(RunnerError, "stop"):
+                    replay_native(failure=self.bundle_path, role=role, output=self.root / "native", local_cases=self.cases)
+                self.assertEqual(execute.call_args.kwargs["compat"], role == "openpower")
+
     def test_wrong_role_and_existing_completion_marker_do_not_execute(self):
         output = self.root / "native"
         with patch("equilane.native_replay._execute_native") as execute:

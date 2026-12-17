@@ -66,7 +66,9 @@ f64x2 riscv_sqrt_f64x2(f64x2 a)
 f64x2 riscv_sqrt_scalar_f64x2(f64x2 a)
 {
     u64x2 input = (u64x2)a;
-    u64x2 result = (u64x2)rvv_sqrt(a);
+    /* SSE only evaluates lane zero. Inactive lanes must not raise exceptions. */
+    f64x2 active = {a[0], 0.0};
+    u64x2 result = (u64x2)rvv_sqrt(active);
     return (f64x2)(u64x2){sqrt_f64_bits(input[0], result[0]), input[1]};
 }
 IOITF_BINARY(f64x2, f64x2, riscv_and_f64x2, (f64x2)((u64x2)a & (u64x2)b))

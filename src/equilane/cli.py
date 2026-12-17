@@ -379,7 +379,7 @@ def _native_run(args: argparse.Namespace) -> int:
     cases, isa = _contract_paths(args)
     result = run_native(input_artifact=args.input, cases=cases, isa_registry=isa,
                         role=args.role, output=args.output, library=args.library,
-                        compiler=args.compiler, timeout=args.timeout, jobs=args.jobs)
+                        compiler=args.compiler, timeout=args.timeout, jobs=args.jobs, compat=args.compat)
     errors = sum(record["status"] != "ok" for record in result.records)
     _print({"status": "native_complete" if not errors else "native_execution_failed",
             "role": args.role, "manifest": str(result.manifest_path),
@@ -903,6 +903,8 @@ def _parser() -> argparse.ArgumentParser:
     native.add_argument("--output", required=True, type=Path)
     native.add_argument("--compiler", default="clang")
     native.add_argument("--library", type=Path, help="existing library with authenticated build-evidence.json")
+    native.add_argument("--compat", action="store_true",
+                        help="invoke SSE/SSE2 through the public intrinsic headers")
     native.add_argument("--timeout", type=float, default=5.0, help="per-call worker deadline in seconds")
     native.add_argument("-j", "--jobs", type=_parse_jobs, default=1)
     native.set_defaults(handler=_native_run)

@@ -427,7 +427,9 @@ f32x4 power_sqrt_f32x4(f32x4 a)
 f32x4 power_sqrt_scalar_f32x4(f32x4 a)
 {
     u32x4 input = (u32x4)a;
-    u32x4 result = (u32x4)vec_sqrt(a);
+    /* SSE only evaluates lane zero. Inactive lanes must not raise exceptions. */
+    f32x4 active = {a[0], 0.0f, 0.0f, 0.0f};
+    u32x4 result = (u32x4)vec_sqrt(active);
     return (f32x4)(u32x4){
         sqrt_f32_bits(input[0], result[0]),
         input[1], input[2], input[3]};

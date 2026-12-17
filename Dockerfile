@@ -42,6 +42,7 @@ ENV PATH=/opt/venv/bin:$PATH
 COPY CMakeLists.txt equilane.toml ioitf.toml ./
 COPY adapters ./adapters
 COPY include ./include
+COPY examples ./examples
 COPY contracts ./contracts
 COPY vendor ./vendor
 COPY tools ./tools

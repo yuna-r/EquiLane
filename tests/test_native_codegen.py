@@ -15,6 +15,8 @@ import unittest
 from equilane.canonical import dump_bytes
 from equilane.cases import load_case_definitions, validate_case_definition
 from equilane.generator import generate_artifact
+from equilane.errors import ValidationError
+from equilane.intrinsic_guide import intrinsic_for_case
 from equilane.isa import load_isa_registry
 from equilane.native_codegen import BLOCKS, generate_native_suite, native_compile_flags, raw_declarations
 from equilane.records import FP_EXCEPTION_ORDER, derive_input_id, validate_result_record
@@ -42,6 +44,32 @@ class Output(ctypes.Structure):
 
 
 class NativeCodegenCatalogTests(unittest.TestCase):
+    def test_public_caller_is_byte_identical_across_roles(self):
+        cases = load_case_definitions(ROOT / "10_official_suite/cases")
+        with tempfile.TemporaryDirectory() as tmp:
+            sources = {generate_native_suite(cases, role, tmp, compat=True).read_bytes()
+                       for role in set(ROLES.values())}
+        self.assertEqual(len(sources), 1)
+        source = sources.pop().decode()
+        self.assertIn("#include <immintrin.h>", source)
+        for case in cases:
+            self.assertIn(intrinsic_for_case(case.id)["name"] + "(", source)
+        self.assertIn("_mm_sqrt_sd(p0,p0)", source)
+        self.assertIn("_mm_set_epi64((__m64)p0,(__m64)p1)", source)
+        self.assertIn("_mm_shuffle_pd(p0,p1,3)", source)
+        self.assertNotIn("_mm_shuffle_pd(p0,p1,p2)", source)
+        self.assertNotIn("extern ", source)
+
+    def test_compat_cannot_fall_back_to_raw_avx_or_another_operation(self):
+        cases = load_case_definitions(ROOT / "10_official_suite/avx")
+        division = next(iter(load_case_definitions(ROOT / "10_official_suite/cases/div-f32x4.py")))
+        division.data["arm"]["symbol"] = "arm_mm_add_ps"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValidationError):
+                generate_native_suite(cases, "intel", tmp, compat=True)
+            with self.assertRaisesRegex(ValidationError, "binding"):
+                generate_native_suite([division], "arm", tmp, compat=True)
+
     def test_every_official_operation_has_a_raw_declaration(self):
         names = {path.stem.replace("-", "_") for path in (ROOT / "10_official_suite/cases").glob("*.py")}
         self.assertEqual(set(raw_declarations(ROOT)), names)

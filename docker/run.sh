@@ -4,14 +4,16 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 action=${1:-all}
 case "$action" in
-    all|verify|wrappers|intel|openpower|arm|riscv|compare|report) ;;
+    all|verify|compat|wrappers|intel|openpower|arm|riscv|compare|report) ;;
     -h|--help)
-        echo "Usage: $0 [all|verify|wrappers|intel|openpower|arm|riscv|compare|report] [output-directory]"
+        echo "Usage: $0 [all|verify|compat|wrappers|intel|openpower|arm|riscv|compare|report] [output-directory]"
         exit 0 ;;
     *) echo "Unknown action: $action" >&2; exit 2 ;;
 esac
 if [ "$#" -gt 2 ]; then echo "At most two arguments are accepted" >&2; exit 2; fi
-output=${2:-"$root/artifacts/docker"}
+default_output="$root/artifacts/docker"
+if [ "$action" = compat ]; then default_output="$root/artifacts/docker-compat"; fi
+output=${2:-"$default_output"}
 mkdir -p "$output"
 output=$(CDPATH= cd -- "$output" && pwd)
 prefix=${EQUILANE_IMAGE_PREFIX:-equilane/ubuntu26.04}
@@ -21,7 +23,6 @@ if [ "${EQUILANE_PROFILE:-smoke}" = adversarial ]; then default_count=512; fi
 case "$jobs" in ''|*[!0-9]*|0) echo "EQUILANE_JOBS must be a positive integer" >&2; exit 2 ;; esac
 intel_qemu=${EQUILANE_INTEL_QEMU:-1}
 case "$intel_qemu" in 0|1) ;; *) echo "EQUILANE_INTEL_QEMU must be 0 or 1" >&2; exit 2 ;; esac
-mkdir -p "$output/launcher-errors" "$output/images"
 status=0
 
 record_error() {
@@ -36,8 +37,34 @@ merge_status() {
     fi
 }
 
+archive_previous() {
+    if [ -e "$output/$1" ]; then
+        if [ -z "$canonical_archive" ]; then
+            mkdir -p "$output/canonical/history"
+            canonical_archive=$(mktemp -d "$output/canonical/history/run.XXXXXX")
+        fi
+        case "$1" in canonical/*) mkdir -p "$canonical_archive/canonical" ;; esac
+        mv "$output/$1" "$canonical_archive/$1"
+    fi
+}
+
 invalidate() {
-    rm -f "$output/pipeline-summary.json" "$output/pipeline-report.html" "$output/compare-openpower.json" "$output/compare-arm.json" "$output/compare-riscv.json"
+    canonical_archive=
+    case "$action" in
+        all|verify|compat)
+            # Keep both sides of older compatibility reports together, even if
+            # Docker fails before writing the first new vector.
+            if [ "$action" = compat ] || [ -d "$output/compat" ]; then
+                for previous in compat vectors native pipeline-summary.json pipeline-report.html \
+                        traceability.json traceability-report.json launcher-errors; do
+                    archive_previous "$previous"
+                done
+            fi ;;
+    esac
+    mkdir -p "$output/launcher-errors" "$output/images"
+    if [ "$action" != compat ]; then
+        rm -f "$output/pipeline-summary.json" "$output/pipeline-report.html" "$output/compare-openpower.json" "$output/compare-arm.json" "$output/compare-riscv.json"
+    fi
     case "$action" in
         all|verify|wrappers)
             for target in intel openpower arm riscv riscv-vlen256; do
@@ -55,26 +82,15 @@ invalidate() {
         for target in intel openpower arm riscv; do rm -f "$output/native-tests/$target/manifest.json"; done
     fi
     case "$action" in
-        all|verify)
+        all|verify|compat)
             rm -f "$output/vectors/test-vectors.manifest.json" "$output/traceability.json" "$output/traceability-report.json"
-            if [ -d "$output/avx" ]; then
-                mkdir -p "$output/canonical/history"
-                mv "$output/avx" "$(mktemp -d "$output/canonical/history/run.XXXXXX")/avx"
-            fi
-            for target in intel openpower arm riscv; do
-                case "$target" in openpower) stem=power ;; *) stem=$target ;; esac
-                rm -f "$output/native/$target/$stem-results.manifest.json" "$output/native/$target/native-traceability.json"
+            if [ "$action" != compat ]; then archive_previous avx; fi
+            for target in intel openpower arm riscv riscv-vlen256; do
+                case "$target" in openpower) stem=power ;; *) stem=${target%-vlen256} ;; esac
+                rm -f "$output/native/$target/$stem-results.manifest.json" "$output/native/$target/native-traceability.json" "$output/native/$target/runner-attempt.json"
             done
-            rm -f "$output/native/riscv-vlen256/riscv-results.manifest.json" "$output/native/riscv-vlen256/native-traceability.json"
-            canonical_archive=
             for target in openpower arm riscv riscv-vlen256; do
-                if [ -e "$output/canonical/compare-$target" ]; then
-                    if [ -z "$canonical_archive" ]; then
-                        mkdir -p "$output/canonical/history"
-                        canonical_archive=$(mktemp -d "$output/canonical/history/run.XXXXXX")
-                    fi
-                    mv "$output/canonical/compare-$target" "$canonical_archive/compare-$target"
-                fi
+                archive_previous "canonical/compare-$target"
             done ;;
     esac
 }
@@ -84,9 +100,18 @@ fallback_report() {
     printf '%s\n' '<!doctype html><html lang="en"><meta charset="utf-8"><title>EquiLane Docker verification</title><h1>Docker verification failed</h1><p>Docker could not generate the complete report. Inspect the launcher-errors directory and command logs.</p><a href="pipeline-summary.json">Run status</a></html>' > "$output/pipeline-report.html"
 }
 
+fallback_compat_report() {
+    mkdir -p "$output/compat"
+    printf '%s\n' '{"status":"error","exit_code":2,"error":"Docker could not generate the compatibility report. Inspect launcher-errors and command logs."}' > "$output/compat/summary.json"
+    printf '%s\n' '<!doctype html><html lang="en"><meta charset="utf-8"><title>EquiLane compatibility</title><h1>Compatibility verification failed</h1><p>Inspect the launcher-errors directory and command logs.</p><a href="summary.json">Run status</a></html>' > "$output/compat/report.html"
+}
+
 invalidate
 host_arch=$(docker info --format '{{.Architecture}}') || {
-    code=$?; record_error docker connection "$code"; fallback_report; exit 2;
+    code=$?; record_error docker connection "$code"
+    case "$action" in compat|verify) fallback_compat_report ;; esac
+    if [ "$action" != compat ]; then fallback_report; fi
+    exit 2
 }
 case "$host_arch" in
     aarch64|arm64) host_arch=arm64; host_role=arm ;;
@@ -140,7 +165,7 @@ build_image() {
 run_target() {
     configure_role "$1"
     shift
-    image_id=$(cat "$output/images/$active_role.id") || return $?
+    image_id=$(cat "$output/images/$active_role.id") || return 2
     case "$image_id" in sha256:*) ;; *) return 2 ;; esac
     if [ "$explicit_qemu" = 1 ] && [ "$1" = equilane ] && [ "$2" = run-native ]; then
         # VirtualApple can omit SSE flags and change NaN sign bits. Keep the
@@ -149,8 +174,8 @@ run_target() {
         echo "Intel native ABI via /usr/local/bin/qemu-x86_64 (CPU=max)" >&2
         set -- -e QEMU_CPU=max -e EQUILANE_QEMU_X86_64=1 "$image_id" \
             /usr/local/bin/qemu-x86_64 /opt/venv/bin/python -m equilane "$@"
-    elif [ "$explicit_qemu" = 1 ] && [ "${3:-}" = verify-native ]; then
-        # verify-native starts fresh interpreters to load the encoded ABI.
+    elif [ "$explicit_qemu" = 1 ] && { [ "${3:-}" = verify-native ] || [ "${3:-}" = equilane.compat_examples ]; }; then
+        # Tests and public examples launch their own x86 executables.
         set -- -e QEMU_CPU=max -e EQUILANE_QEMU_X86_64=1 "$image_id" "$@"
     elif [ -n "$active_cpu" ]; then
         set -- -e "QEMU_CPU=$active_cpu" "$image_id" "$@"
@@ -187,47 +212,76 @@ compare_wrappers() {
     done
 }
 
-canonical_pipeline() {
-    # The same canonical vectors are decoded by the actual C ABI on every CPU.
-    ensure_comparator || return 2
-    code=0
-    run_target "$comparator_role" equilane generate-vectors --profile "${EQUILANE_PROFILE:-smoke}" \
-        --count-per-case "${EQUILANE_COUNT_PER_CASE:-$default_count}" --output /results/vectors || code=$?
-    if [ "$code" -ne 0 ]; then record_error canonical-vectors generate "$code"; return 2; fi
-    for target in intel openpower arm riscv; do
+run_variant() {
+    if [ "$1" = riscv-vlen256 ]; then
+        shift
+        EQUILANE_RISCV_CPU=rva23s64,vlen=256 run_target riscv "$@"
+    else
+        run_target "$@"
+    fi
+}
+
+run_abi_pipeline() {
+    stage=$1
+    case "$stage" in
+        canonical) base=/results; set -- ;;
+        compat) base=/results/compat; set -- --compat ;;
+    esac
+    targets="openpower arm riscv"
+    if [ "$host_arch" != riscv64 ]; then targets="$targets riscv-vlen256"; fi
+    for target in intel $targets; do
+        role=${target%-vlen256}
         code=0
-        run_target "$target" equilane run-native --input /results/vectors --role "$target" \
-            --output "/results/native/$target" --compiler clang --jobs "$jobs" || code=$?
+        run_variant "$target" equilane run-native "$@" --input /results/vectors --role "$role" \
+            --output "$base/native/$target" --compiler clang --jobs "$jobs" || code=$?
         merge_status "$code"
-        if [ "$code" -gt 1 ]; then record_error "canonical-$target" native "$code"; fi
+        if [ "$code" -gt 1 ]; then record_error "$stage-$target" native "$code"; continue; fi
+        if [ "$stage" = compat ]; then
+            code=0
+            run_variant "$target" python3 -m equilane.compat_examples --role "$role" \
+                --native "$base/native/$target" --output "$base/examples/$target" || code=$?
+            merge_status "$code"
+            if [ "$code" -gt 1 ]; then record_error "compat-examples-$target" examples "$code"; fi
+        fi
     done
-    if [ -n "${EQUILANE_CI_URL:-}" ]; then
+    if [ "$stage" = canonical ] && [ -n "${EQUILANE_CI_URL:-}" ]; then
         code=0
         run_target "$comparator_role" python3 -m equilane.traceability --directory /results \
             --ci-url "$EQUILANE_CI_URL" || code=$?
         if [ "$code" -ne 0 ]; then record_error traceability trace "$code"; fi
     fi
-    for target in openpower arm riscv; do
+    for target in $targets; do
         code=0
         run_target "$comparator_role" equilane compare-results --input /results/vectors \
-            --intel /results/native/intel --target "/results/native/$target" --target-role "$target" \
-            --output "/results/canonical/compare-$target" --showcase-report || code=$?
+            --intel "$base/native/intel" --target "$base/native/$target" --target-role "${target%-vlen256}" \
+            --output "$base/canonical/compare-$target" --showcase-report || code=$?
         merge_status "$code"
-        if [ "$code" -gt 1 ]; then record_error "canonical-compare-$target" compare "$code"; fi
+        if [ "$code" -gt 1 ]; then record_error "$stage-compare-$target" compare "$code"; fi
     done
-    if [ "$host_arch" != riscv64 ]; then
-        code=0
-        EQUILANE_RISCV_CPU=rva23s64,vlen=256 run_target riscv equilane run-native --input /results/vectors --role riscv \
-            --output /results/native/riscv-vlen256 --compiler clang --jobs "$jobs" || code=$?
-        merge_status "$code"
-        if [ "$code" -gt 1 ]; then record_error canonical-riscv-vlen256 native "$code"; fi
-        code=0
-        run_target "$comparator_role" equilane compare-results --input /results/vectors \
-            --intel /results/native/intel --target /results/native/riscv-vlen256 --target-role riscv \
-            --output /results/canonical/compare-riscv-vlen256 --showcase-report || code=$?
-        merge_status "$code"
-        if [ "$code" -gt 1 ]; then record_error canonical-compare-riscv-vlen256 compare "$code"; fi
+}
+
+canonical_pipeline() {
+    # Both ABIs decode precisely the same corpus, including any random inputs.
+    ensure_comparator || { record_error canonical-image image "$?"; return 2; }
+    run_target "$comparator_role" equilane generate-vectors --profile "${EQUILANE_PROFILE:-smoke}" \
+        --count-per-case "${EQUILANE_COUNT_PER_CASE:-$default_count}" --output /results/vectors || {
+        record_error canonical-vectors generate "$?"; return 2
+    }
+    run_abi_pipeline canonical
+    case "$action" in compat|verify) run_abi_pipeline compat ;; esac
+}
+
+render_compat_report() {
+    ensure_comparator || { fallback_compat_report; return 2; }
+    set -- python3 -m equilane.compat_report --directory /results
+    if [ "$host_arch" != riscv64 ]; then set -- "$@" --vlen256; fi
+    code=0
+    run_target "$comparator_role" "$@" || code=$?
+    if [ ! -f "$output/compat/summary.json" ] || [ ! -f "$output/compat/report.html" ]; then
+        record_error compat-report report "$code"
+        fallback_compat_report
     fi
+    merge_status "$code"
 }
 
 avx_pipeline() {
@@ -267,11 +321,16 @@ render_report() {
 }
 
 case "$action" in
-    all|verify|wrappers)
+    all|verify|compat|wrappers)
         for target in intel openpower arm riscv; do
             code=0
             build_image "$target" || code=$?
-            if [ "$code" -ne 0 ]; then record_error "$target-build" build "$code"; continue; fi
+            if [ "$code" -ne 0 ]; then
+                rm -f "$output/images/$target.id"
+                record_error "$target-build" build "$code"
+                continue
+            fi
+            if [ "$action" = compat ]; then continue; fi
             if [ "$action" = verify ]; then
                 code=0
                 run_target "$target" python3 /opt/equilane/docker/native_suite.py verify-native \
@@ -282,17 +341,16 @@ case "$action" in
             capture "$target" || code=$?
             if [ "$code" -ne 0 ]; then record_error "$target-capture" capture "$code"; fi
         done
-        if [ "$host_arch" != riscv64 ]; then
+        if [ "$action" != compat ] && [ "$host_arch" != riscv64 ]; then
             code=0
             EQUILANE_RISCV_CPU=rva23s64,vlen=256 run_target riscv python3 /opt/equilane/docker/native_suite.py capture \
                 --target riscv --output /results/riscv-vlen256 || code=$?
             if [ "$code" -ne 0 ]; then record_error riscv-vlen256-capture capture "$code"; fi
         fi
-        case "$action" in
-            all|verify)
-                canonical_pipeline || merge_status $?
-                avx_pipeline || merge_status $? ;;
-        esac
+        if [ "$action" != wrappers ]; then canonical_pipeline || merge_status $?; fi
+        case "$action" in compat|verify) render_compat_report || merge_status $? ;; esac
+        if [ "$action" = compat ]; then exit "$status"; fi
+        if [ "$action" != wrappers ]; then avx_pipeline || merge_status $?; fi
         if [ "$action" = verify ]; then
             code=0
             run_target "$host_role" python3 /opt/equilane/docker/native_suite.py quality --output /results/quality --jobs "$jobs" || code=$?

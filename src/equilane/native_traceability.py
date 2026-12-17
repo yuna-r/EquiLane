@@ -9,7 +9,7 @@ import re
 from .artifacts import InputArtifact, validate_result_artifact
 from .canonical import (
     dump_bytes, loads, read_canonical_json, require_exact_keys, require_int,
-    require_object, require_string, sha256_bytes,
+    require_object, require_string, sha256_bytes, sha256_file,
 )
 from .cases import CaseRegistry
 from .errors import ValidationError
@@ -184,6 +184,15 @@ def _validated_trace(output, *, input_artifact, cases, isa_registry, role=None):
         object_file = library.parent / (unit["id"] + ".o")
         if not object_file.is_file() or sha256_bytes(object_file.read_bytes()) != unit["object_sha256"]:
             raise ValidationError(f"native trace object bytes do not match build unit {unit['id']}")
+    compat = any(unit["id"] == "adapter.compat" for unit in evidence["build_units"])
+    if compat != ("compat" in evidence):
+        raise ValidationError("native trace is missing or mislabels the compatibility caller")
+    if compat:
+        digest = sha256_file(library.parent / "compat-calls.c")
+        _same(evidence["compat"], {"caller_sha256": digest,
+                                  "header_mode": "compiler" if role == "intel" else "compat"}, "build.compat")
+        _same(source_files.get(str(Path(evidence["library"]).with_name("compat-calls.c"))),
+              digest, "build.compat.caller")
 
     execution = require_object(trace["execution"], "trace.execution")
     require_exact_keys(execution, {

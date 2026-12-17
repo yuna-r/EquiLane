@@ -10,6 +10,7 @@ import re
 
 from .cases import CaseDefinition
 from .errors import ValidationError
+from .intrinsic_guide import intrinsic_for_case
 
 BLOCKS = ("f32x4", "f64x2", "i8x16", "i16x8", "i32x4", "i64x2")
 PREFIXES = {"intel": "intel", "openpower": "power", "arm": "arm", "riscv": "riscv"}
@@ -68,7 +69,51 @@ def _return_parameters(contract: dict) -> tuple[str, int, int, int]:
     return f'"{element}"', width, int(contract.get("lanes", 1)), scalar
 
 
-def generate_native_suite(cases, role: str, output_directory: str | Path, *, project_root: str | Path | None = None) -> Path:
+_COMPAT_PREAMBLE = """#include <immintrin.h>
+/* Only the runner's exported symbols need architecture-specific names. */
+#if defined(__x86_64__)
+#define NS_EXPORT(name) intel_##name
+#elif defined(__aarch64__)
+#define NS_EXPORT(name) arm_##name
+#elif defined(__powerpc64__)
+#define NS_EXPORT(name) power_##name
+#elif defined(__riscv)
+#define NS_EXPORT(name) riscv_##name
+#else
+#error Unsupported native ABI
+#endif
+#define NS_STRING_RAW(x) #x
+#define NS_STRING(x) NS_STRING_RAW(x)
+"""
+
+
+def _compat_call(case: CaseDefinition, name: str, result_type: str) -> str:
+    """Invoke a public intrinsic, keeping compile-time controls literal."""
+    contracts = case.signature["arguments"]
+    args = [f"p{i}" for i in range(len(contracts))]
+    if name == "_mm_sqrt_sd":
+        # The official unary case uses the same vector for both operands.
+        args = ["p0", "p0"]
+    elif name == "_mm_set_epi64":
+        args = ["(__m64)p0", "(__m64)p1"]
+    assign = "" if result_type == "void" else "returned="
+    lines = [] if not assign else [f"{result_type} returned;\n"]
+    controls = [i for i, param in enumerate(contracts) if param["type"] == "immediate"]
+    if not controls:
+        lines.append(f"{assign}{name}({','.join(args)});\n")
+    else:
+        if controls != [len(args) - 1]:
+            raise ValidationError(f"case {case.id}: unsupported immediate position")
+        lines.append(f"switch ({args[-1]}) {{\n")
+        for value in case.data["immediates"][contracts[-1]["name"]]["values"]:
+            args[-1] = str(value)
+            lines.append(f"case {value}: {assign}{name}({','.join(args)}); break;\n")
+        lines.append("default: goto fp_failure;\n}\n")
+    return "".join(lines)
+
+
+def generate_native_suite(cases, role: str, output_directory: str | Path, *,
+                          project_root: str | Path | None = None, compat: bool = False) -> Path:
     """Write generated ABI C; compile with runtime C, six C blocks and root includes.
 
     Each exported case symbol has ``ioitf_case_fn``'s public ABI. The three
@@ -80,7 +125,9 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
     prefix = PREFIXES[role]
     lines = ['/* Generated from validated case signatures; do not edit. */\n',
              '#include "adapters/common/native_suite_runtime.h"\n#include <string.h>\n']
-    if role == "arm":
+    if compat:
+        lines.append(_COMPAT_PREAMBLE)
+    elif role == "arm":
         lines.append('#include "10_official_suite/arm/neon_helpers.h"\n')
     elif role == "riscv":
         lines.append('#include "10_official_suite/riscv/rvv128.h"\n')
@@ -89,14 +136,16 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
             lines.append('#include <emmintrin.h>\n')
         else:
             lines.append('#include <altivec.h>\n')
+    if compat or role in ("intel", "openpower"):
         for name, scalar in VECTOR_TYPES.items():
             actual = "__m128" if name == "f32x4" else "__m128d" if name == "f64x2" else "__m128i"
-            lines.append(f'typedef {actual if role == "intel" else "__vector " + scalar} {name};\n')
-    for name, (result, arguments) in sorted(functions.items()):
-        lines.append(f"extern {result} {prefix}_{name}({','.join(t for _, t in arguments) or 'void'});\n")
+            lines.append(f'typedef {actual if compat or role == "intel" else "__vector " + scalar} {name};\n')
+    if not compat:
+        for name, (result, arguments) in sorted(functions.items()):
+            lines.append(f"extern {result} {prefix}_{name}({','.join(t for _, t in arguments) or 'void'});\n")
     wide = {"add_f32x8": "f32x8", "add_u8x32": "u8x32", "add_u32x8": "u32x8",
             "add_u64x4": "u64x4", "permute_u32x8": "u32x8"}
-    if role in ("intel", "openpower"):
+    if not compat and role in ("intel", "openpower"):
         lines.append('#include "adapters/common/avx256.h"\n')
         for name, shape in wide.items():
             functions[name] = (shape, [("a", shape), ("b", shape)])
@@ -124,6 +173,12 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
         symbol = str(case.data[role]["symbol"])
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", symbol):
             raise ValidationError(f"case {case.id}: invalid ABI symbol")
+        if compat:
+            binding = intrinsic_for_case(case.id)
+            if not binding or prefix + binding["name"] != symbol:
+                raise ValidationError(f"case {case.id}: missing or inconsistent SSE intrinsic binding")
+            intrinsic = binding["name"]
+            symbol = f"NS_EXPORT({intrinsic[1:]})"
         entries.append(symbol)
         normal_count = sum(item["type"] != "immediate" for item in contracts)
         immediate_count = len(contracts) - normal_count
@@ -157,7 +212,10 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
         lines.append(f'if (!ns_capacity(&context,output,{formatted_return})) {{ ns_destroy(&context); return IOITF_CALL_OUTPUT_TOO_SMALL; }}\n'
                      'if (!ns_begin(&context,input->rounding_mode)) goto fp_failure;\n')
         expression = f"{prefix}_{operation}({','.join(f'p{i}' for i in range(len(arguments)))})"
-        if result_type == "void":
+        if compat:
+            lines.append(_compat_call(case, intrinsic, result_type))
+            returned = "NULL" if result_type == "void" else "&returned"
+        elif result_type == "void":
             lines.append(expression + ";\n")
             returned = "NULL"
         else:
@@ -170,15 +228,18 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
                      'fp_failure: output->return_size=output->effects_size=0; ns_destroy(&context); return IOITF_CALL_RESOURCE_ERROR;\n}\n')
     if not entries or len(set(entries)) != len(entries):
         raise ValidationError("native symbol registry is empty or contains duplicate symbols")
-    lines.append('static const char *const registered_symbols[]={\n' + ",\n".join(f'"{name}"' for name in sorted(entries)) + '};\n')
+    def quoted(name):
+        return f"NS_STRING({name})" if compat else f'"{name}"'
+
+    lines.append('static const char *const registered_symbols[]={\n' + ",\n".join(map(quoted, sorted(entries))) + '};\n')
     lines.append('size_t equilane_symbol_count(void) { return sizeof(registered_symbols)/sizeof(registered_symbols[0]); }\n'
                  'const char *equilane_symbol_at(size_t index) { return index<equilane_symbol_count()?registered_symbols[index]:NULL; }\n'
                  'ioitf_case_fn equilane_lookup(const char *name) { if (!name) return NULL;\n')
     for name in sorted(entries):
-        lines.append(f'if (strcmp(name,"{name}")==0) return {name};\n')
+        lines.append(f'if (strcmp(name,{quoted(name)})==0) return {name};\n')
     lines.append('return NULL; }\n')
     directory = Path(output_directory)
     directory.mkdir(parents=True, exist_ok=True)
-    generated = directory / f"encoded-{role}.c"
+    generated = directory / ("compat-calls.c" if compat else f"encoded-{role}.c")
     generated.write_text("".join(lines), encoding="utf-8")
     return generated
