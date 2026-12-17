@@ -94,6 +94,12 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
             lines.append(f'typedef {actual if role == "intel" else "__vector " + scalar} {name};\n')
     for name, (result, arguments) in sorted(functions.items()):
         lines.append(f"extern {result} {prefix}_{name}({','.join(t for _, t in arguments) or 'void'});\n")
+    wide = {"add_f32x8": "f32x8", "add_u8x32": "u8x32", "add_u32x8": "u32x8",
+            "add_u64x4": "u64x4", "permute_u32x8": "u32x8"}
+    if role in ("intel", "openpower"):
+        lines.append('#include "adapters/common/avx256.h"\n')
+        for name, shape in wide.items():
+            functions[name] = (shape, [("a", shape), ("b", shape)])
     entries = []
     for case in sorted(cases, key=lambda item: item.id):
         if role not in case.target_roles:
@@ -105,6 +111,14 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
             raise ValidationError(f"case {case.id}: no native wrapper for {operation!r}")
         result_type, arguments = functions[operation]
         contracts = case.signature["arguments"]
+        if operation in wide:
+            feature = "avx" if result_type == "f32x8" else "avx2"
+            if feature not in case.required_isa("intel"):
+                raise ValidationError(f"case {case.id}: missing {feature} requirement")
+            element, lanes = result_type.split("x")
+            if any(item.get("type") != "vector" or item.get("element") != element
+                   or item.get("lanes") != int(lanes) for item in [*contracts, case.signature["return"]]):
+                raise ValidationError(f"case {case.id}: expected {result_type} vectors")
         if len(contracts) != len(arguments):
             raise ValidationError(f"case {case.id}: native and encoded signature arity differs")
         symbol = str(case.data[role]["symbol"])
@@ -141,7 +155,7 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
                 scalar = int(contract["type"] == "scalar")
                 lines.append(f'if (!ns_value(&context,"{name}","{element}",{width},{lanes},{scalar},&p{index},sizeof(p{index}))) goto invalid;\n')
         lines.append(f'if (!ns_capacity(&context,output,{formatted_return})) {{ ns_destroy(&context); return IOITF_CALL_OUTPUT_TOO_SMALL; }}\n'
-                     'if (!ns_begin(&context,input->rounding_mode)) goto runtime;\n')
+                     'if (!ns_begin(&context,input->rounding_mode)) goto fp_failure;\n')
         expression = f"{prefix}_{operation}({','.join(f'p{i}' for i in range(len(arguments)))})"
         if result_type == "void":
             lines.append(expression + ";\n")
@@ -149,10 +163,11 @@ def generate_native_suite(cases, role: str, output_directory: str | Path, *, pro
         else:
             lines.append(f"{result_type} returned={expression};\n")
             returned = "&returned"
-        lines.append('if (!ns_end(&context,&output->normalized_fp_exceptions)) goto runtime;\n'
+        flags = "&output->normalized_fp_exceptions" if case.environment["observe_fp_exceptions"] else "NULL"
+        lines.append(f'if (!ns_end(&context,{flags})) goto fp_failure;\n'
                      f'ns_encode(&context,output,{formatted_return},{returned}); ns_destroy(&context); return IOITF_CALL_OK;\n'
                      'invalid: output->status=IOITF_OUTPUT_INVALID_INPUT; output->return_size=output->effects_size=0; ns_destroy(&context); return IOITF_CALL_OK;\n'
-                     'runtime: output->status=IOITF_OUTPUT_RUNTIME_ERROR; output->return_size=output->effects_size=0; ns_destroy(&context); return IOITF_CALL_OK;\n}\n')
+                     'fp_failure: output->return_size=output->effects_size=0; ns_destroy(&context); return IOITF_CALL_RESOURCE_ERROR;\n}\n')
     if not entries or len(set(entries)) != len(entries):
         raise ValidationError("native symbol registry is empty or contains duplicate symbols")
     lines.append('static const char *const registered_symbols[]={\n' + ",\n".join(f'"{name}"' for name in sorted(entries)) + '};\n')

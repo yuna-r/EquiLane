@@ -35,7 +35,30 @@ comparison:
 
 environment:
   fp_rounding_modes: [nearest_even]
-  observe_fp_exceptions: false
+  observe_fp_exceptions: true
+
+regressions:
+  fp-invalid.v1:
+    input_id: "e6a73dcfd3ecf6c773d2b6538293b8502a0c368fb40432bc2ba40d5c165d59f2"
+    expected_intel:
+      status: ok
+      observed:
+        fp_exceptions: [invalid]
+        return: {"element": "f64", "lanes": ["0x7ff8000000000001", "0x0000000000000000"]}
+  fp-overflow.v1:
+    input_id: "22be2d06643cb2dfeeca4e52c3967e9fbae6df0f7567b81e199ba718720c410d"
+    expected_intel:
+      status: ok
+      observed:
+        fp_exceptions: [overflow, inexact]
+        return: {"element": "f64", "lanes": ["0x7ff0000000000000", "0x0000000000000000"]}
+  fp-inexact.v1:
+    input_id: "898ae97545e946f91ea78ac1698c39d0aecae75bb00a4931fc063cb9ea00318a"
+    expected_intel:
+      status: ok
+      observed:
+        fp_exceptions: [inexact]
+        return: {"element": "f64", "lanes": ["0x3ff0000000000001", "0x0000000000000000"]}
 
 tags: []
 """

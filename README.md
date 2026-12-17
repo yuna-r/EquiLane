@@ -8,7 +8,7 @@ Intel Intrinsics GuideとIntel側の実行結果を基準に、OpenPOWER・ARM64
 移植実装が同じ振る舞いを再現できているか確認します。268操作の実装、入力生成、ビット単位の比較、
 不一致の再実行、HTMLレポートを収録しています。
 
-**268操作はIntel Intrinsics Guide全体ではありません。** Guide 3.6.9の7,126名称のうち268名称を登録しています。
+**268操作はIntel Intrinsics Guide全体ではありません。** 標準のSSE/SSE2スイートはGuide 3.6.9の7,126名称のうち268名称を登録しています。
 SVMLを除くSSEには未登録78名称、SSE2には未登録46名称があります。別名・マクロも名称ごとに数えた
 [収録範囲と未登録一覧](documentation/intrinsic-coverage.json)を公開しています。
 
@@ -87,17 +87,39 @@ NaNの符号・payload、signed zeroなどの差も、そのまま比較結果�
 
 ## 何件を、どの経路で調べるか
 
-`all` は、次の2つの経路を実行します。
+`all` は、標準268操作とIntel・OpenPOWER用の追加5操作を実行します。
 
 | 経路 | 既定の入力数 | 主な成果物 |
 |---|---:|---|
 | raw C wrapperを直接呼ぶ | 268操作 × 3入力 = 804件 / 対象 | `<role>/outputs.jsonl`、`compare-<role>.json` |
 | 共通C ABIへJSON入力を渡す | 265操作 × 8入力 + setzero 3入力 = 2,123件 / 対象 | `native/<role>/`、`canonical/compare-<role>/` |
+| AVX / AVX2の共通C ABI | 5操作 × 8入力 = 40件 / Intel・OpenPOWER | `avx/native/`、`avx/canonical/compare-openpower/` |
 
-共通C ABIの経路はCPU・FP設定を事前確認し、隔離workerで実行します。
+共通C ABIでは、実行前にCPU機能と5種類の例外フラグの個別設定・消去を検査します。
+隔離したworkerで演算直前にFP制御レジスタを読み戻し、フラグをクリアします。
 ビルド証跡と、case・symbol・入力・結果を結ぶtraceabilityも保存します。
 RISC-V以外のDockerホストでは、VLEN 128 / 256の両方を確認します。
 件数と成否の機械可読な集計は `pipeline-summary.json` にあります。
+
+### 浮動小数点例外の読み方
+
+標準268操作のうち、浮動小数点の算術・比較・変換など **107操作** で例外の種類も比較します。
+残りの161操作は整数演算やビット単位の移動などです。既定の8入力では、Intelの期待値を固定した
+**176件の回帰入力** が含まれます。最近接偶数丸めで、無効演算、ゼロ除算、オーバーフロー、
+アンダーフロー、不正確の各例外と、複数の例外が同時に発生する場合、例外なしの場合を検査します。
+smokeを手動で1〜6入力に減らすと、回帰入力の一部だけが対象になります。変更前の入力と結果は再生成してください。
+
+たとえば `1.0 / 0.0` の結果がともに正の無限大でも、片方だけに `divide-by-zero` があれば不一致です。
+`canonical/compare-<role>/summary.json` の `fp_exceptions.flags_only_inputs` が例外だけの不一致件数です。
+`missing` と `extra` はIntelを基準に例外の種類ごとに数えます。Intel側で回帰の期待値が崩れた場合は
+`reference-error.json` を残し、対象CPUとの比較を中止します。raw wrapperは出力バイトのみを比較します。
+
+ARM64 Dockerホストでは、Intelの共通C ABIに既定で `qemu-x86_64` を使います。
+`EQUILANE_INTEL_QEMU=0` でDockerの既定の変換経路に戻せます。変換経路によってNaNの符号や例外に差が出ることがあります。
+AVX / AVX2はIntelのCPUIDとXGETBVで使用可否を調べ、OpenPOWERでは256ビットを128ビットずつに分けます。
+標準プロジェクトでは再実行時にAVX用の定義を自動選択します。明示する場合は `--cases 10_official_suite/avx` を使います。
+
+### 大量入力と再現
 
 移植の見落としを詳しく探す場合は、境界値を増やした `adversarial` を選べます。
 
@@ -105,7 +127,7 @@ RISC-V以外のDockerホストでは、VLEN 128 / 256の両方を確認します
 EQUILANE_PROFILE=adversarial ./docker/run.sh all artifacts/adversarial
 ```
 
-既定で **1対象あたり135,427入力**、通常の8入力設定の約63.8倍を実行します。264操作は512入力、3つのsetzero操作は各1入力、
+標準268操作では既定で **1対象あたり135,427入力**、通常の8入力設定の約63.8倍を実行します。264操作は512入力、3つのsetzero操作は各1入力、
 入力が8bit値1個の `_mm_set1_epi8` は、存在する全256入力を調べます。
 整数の桁あふれ境界・各bit・レーン順序、±0・subnormal・NaNの符号とpayload、
 変換や丸めの境界、許可済みの全即値、非整列メモリと前後の保護領域を含めます。
@@ -116,7 +138,14 @@ EQUILANE_PROFILE=adversarial ./docker/run.sh all artifacts/adversarial
 さらに増やす場合は `EQUILANE_COUNT_PER_CASE=2048` などを追加できます。
 この収録率と、C実装を実行して一致した割合は別に確認してください。
 大量の不一致も全件判定し、`differences.jsonl` へ保存します。
-HTMLの詳細表示と個別の再実行用ファイルは、既定では各比較の先頭128件までです。
+再実行用バンドルも既定で全不一致分を保存します。`compare-results --failure-limit N` で件数を絞れます。
+adversarialのHTML詳細は既定で先頭128件を表示します。再実行前には、使用したISAとその依存先をローカル定義と照合します。
+
+`run-native` は検証済みの入力を一時SQLiteに保存し、最大2,048件ずつ処理します。
+実行全体を継続できない場合、出力先に `runner-attempt.json` を残します。
+`validate-artifact --kind attempt --manifest <path> --input <vectors>` は有効な失敗記録で終了コード4を返します。
+`EQUILANE_CI_URL` にCI実行URLを設定すると、標準スイートのIntelとOpenPOWERを結ぶ `traceability.json` も生成します。
+GitHub ActionsのsmokeではJUnitと失敗時の再現用ファイルを回収します。
 
 テスト工程までまとめて実行する場合：
 

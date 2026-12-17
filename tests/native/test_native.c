@@ -290,7 +290,7 @@ static void test_internal_fp_observation_boundary(void)
     CHECK(context.extract_calls == 1);
     CHECK(captured == IOITF_FP_INEXACT);
     CHECK(context.captured_seen_during_extract == IOITF_FP_INEXACT);
-    CHECK(output.normalized_fp_exceptions == 0);
+    CHECK(output.normalized_fp_exceptions == IOITF_FP_INEXACT);
     CHECK(output.return_size == strlen(ROUND_NEAREST_EXPECTED));
     CHECK(memcmp(buffer, ROUND_NEAREST_EXPECTED,
                  strlen(ROUND_NEAREST_EXPECTED)) == 0);
@@ -397,10 +397,10 @@ static void test_portable_cases(void)
                IOITF_ROUND_NEAREST_EVEN, SET1_SIGNALING_NAN_EXPECTED, 0);
     check_case(portable_mm_add_pd, ROUNDING_ARGUMENTS,
                IOITF_ROUND_NEAREST_EVEN, ROUND_NEAREST_EXPECTED,
-               0);
+               IOITF_FP_INEXACT);
     check_case(portable_mm_add_pd, ROUNDING_ARGUMENTS,
                IOITF_ROUND_TOWARD_ZERO, ROUND_ZERO_EXPECTED,
-               0);
+               IOITF_FP_INEXACT);
     check_case(portable_mm_shuffle_epi32, SHUFFLE_0_ARGUMENTS,
                IOITF_ROUND_NEAREST_EVEN, SHUFFLE_0_EXPECTED, 0);
     check_case(portable_mm_shuffle_epi32, SHUFFLE_1_ARGUMENTS,
@@ -422,10 +422,10 @@ static void test_native_cases_when_available(void)
                IOITF_ROUND_NEAREST_EVEN, SET1_SIGNALING_NAN_EXPECTED, 0);
     check_case(NATIVE_ADD, ROUNDING_ARGUMENTS,
                IOITF_ROUND_NEAREST_EVEN, ROUND_NEAREST_EXPECTED,
-               0);
+               IOITF_FP_INEXACT);
     check_case(NATIVE_ADD, ROUNDING_ARGUMENTS,
                IOITF_ROUND_TOWARD_ZERO, ROUND_ZERO_EXPECTED,
-               0);
+               IOITF_FP_INEXACT);
     check_case(NATIVE_SHUFFLE, SHUFFLE_0_ARGUMENTS,
                IOITF_ROUND_NEAREST_EVEN, SHUFFLE_0_EXPECTED, 0);
     check_case(NATIVE_SHUFFLE, SHUFFLE_1_ARGUMENTS,

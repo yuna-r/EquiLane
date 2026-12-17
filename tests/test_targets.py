@@ -36,7 +36,7 @@ class TargetContractTests(unittest.TestCase):
         self.assertEqual(FP_CONTROL_KEYS["riscv64"], {"exception_traps_enabled"})
 
     def test_every_official_pack_has_valid_architecture_specific_bindings(self):
-        self.assertEqual(len(self.cases), 254)
+        self.assertEqual(len(self.cases), 268)
         for case in self.cases:
             with self.subTest(case=case.id):
                 self.assertEqual(case.target_roles, TARGET_ROLES)

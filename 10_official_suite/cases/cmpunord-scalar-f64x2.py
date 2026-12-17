@@ -35,7 +35,16 @@ comparison:
 
 environment:
   fp_rounding_modes: [nearest_even]
-  observe_fp_exceptions: false
+  observe_fp_exceptions: true
+
+regressions:
+  fp-invalid.v1:
+    input_id: "a316386ac1f5ef67a38fc4dbdb3f9b6d75051ad23bdf06ca854f0fa2005ec579"
+    expected_intel:
+      status: ok
+      observed:
+        fp_exceptions: [invalid]
+        return: {"element": "f64", "lanes": ["0xffffffffffffffff", "0x0000000000000000"]}
 
 tags: [lane-order-sensitive, nan-sensitive]
 """

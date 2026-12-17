@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import re
 
@@ -45,6 +46,26 @@ def _referenced_file(directory: Path, reference, filename: str):
     return value
 
 
+def input_id_summaries(records):
+    """Hash each case's canonical array of input IDs in a single pass."""
+    digests = {}
+    counts = {}
+    for record in records:
+        case_id = record["case_id"]
+        if case_id not in digests:
+            digests[case_id] = hashlib.sha256(b"[")
+            counts[case_id] = 0
+        else:
+            digests[case_id].update(b",")
+        digests[case_id].update(dump_bytes(record["input_id"]))
+        counts[case_id] += 1
+    summaries = {}
+    for case_id, digest in digests.items():
+        digest.update(b"]")
+        summaries[case_id] = {"inputs": counts[case_id], "input_ids_sha256": digest.hexdigest()}
+    return summaries
+
+
 def validate_traceability(
     output: str | Path,
     *,
@@ -60,6 +81,14 @@ def validate_traceability(
     absolute paths recorded by the original Linux worker.
     """
 
+    trace, _, _ = _validated_trace(
+        output, input_artifact=input_artifact, cases=cases, isa_registry=isa_registry, role=role,
+    )
+    return trace
+
+
+def _validated_trace(output, *, input_artifact, cases, isa_registry, role=None):
+    """Return the authenticated snapshots together, without reopening paths."""
     directory = Path(output)
     if role is not None and role not in TARGETS:
         raise ValidationError("unknown native trace target role")
@@ -169,9 +198,9 @@ def validate_traceability(
         raise ValidationError("native trace Docker image identity is missing")
 
     traced = require_object(trace["cases"], "trace.cases")
-    case_ids = {str(record["case_id"]) for record in input_artifact.records}
-    require_exact_keys(traced, case_ids, location="trace.cases")
-    for case_id in sorted(case_ids):
+    summaries = input_id_summaries(input_artifact.records)
+    require_exact_keys(traced, set(summaries), location="trace.cases")
+    for case_id, summary in summaries.items():
         case = cases.get(case_id)
         item = require_object(traced[case_id], f"trace.cases.{case_id}")
         require_exact_keys(item, {
@@ -180,9 +209,8 @@ def validate_traceability(
         projection = {key: value for key, value in case.data.items() if key not in TARGETS or key == role}
         digest = sha256_bytes(dump_bytes(projection, newline=True))
         _same(item["contract_sha256"], digest, f"trace.cases.{case_id}.contract_sha256")
-        ids = [record["input_id"] for record in input_artifact.records if record["case_id"] == case_id]
-        _same(item["input_ids_sha256"], sha256_bytes(dump_bytes(ids)), f"trace.cases.{case_id}.input_ids_sha256")
-        _same(item["inputs"], len(ids), f"trace.cases.{case_id}.inputs")
+        for field, value in summary.items():
+            _same(item[field], value, f"trace.cases.{case_id}.{field}")
         _same(item["build_units"], environment["case_build_units"][case_id], f"trace.cases.{case_id}.build_units")
         expected_symbol = case.data[role]["symbol"] if role in case.target_roles else None
         _same(item["symbol"], expected_symbol, f"trace.cases.{case_id}.symbol")
@@ -192,7 +220,7 @@ def validate_traceability(
             _same(operations.get(case_id), item["operation"], f"build.case_operations.{case_id}")
         if case.source_path is not None and case.source_path.suffix == ".py":
             _same(item["operation"], case.source_path.stem, f"trace.cases.{case_id}.operation")
-    return trace
+    return trace, evidence, result
 
 
-__all__ = ["validate_traceability"]
+__all__ = ["input_id_summaries", "validate_traceability"]

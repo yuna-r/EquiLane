@@ -336,37 +336,42 @@ def read_canonical_json(path: str | Path) -> dict[str, JSONValue]:
     return obj
 
 
+def parse_canonical_line(line: bytes, *, location: str) -> dict[str, JSONValue]:
+    if line.startswith(b"\xef\xbb\xbf"):
+        raise ValidationError(f"{location}: UTF-8 BOM is not allowed")
+    if not line.endswith(b"\n"):
+        raise ValidationError(f"{location}: missing final LF")
+    if line == b"\n":
+        raise ValidationError(f"{location}: empty lines are not allowed")
+    if b"\r" in line:
+        raise ValidationError(f"{location}: CR is not allowed")
+    try:
+        value = loads(line[:-1].decode("utf-8"), source=location)
+    except UnicodeDecodeError as exc:
+        raise ValidationError(f"{location}: invalid UTF-8") from exc
+    obj = require_object(value, location)
+    if dump_bytes(obj, newline=True) != line:
+        raise ValidationError(f"{location}: JSON is not canonical")
+    return obj
+
+
 def iter_canonical_jsonl_bytes(
     data: bytes, *, source: str = "JSONL snapshot"
 ) -> Iterator[dict[str, JSONValue]]:
-    if data.startswith(b"\xef\xbb\xbf"):
-        raise ValidationError(f"{source}: UTF-8 BOM is not allowed")
-    if not data:
-        return
-    if not data.endswith(b"\n"):
-        raise ValidationError(f"{source}: missing final LF")
-    for line_number, payload in enumerate(data.split(b"\n")[:-1], 1):
-        if not payload:
-            raise ValidationError(f"{source}:{line_number}: empty lines are not allowed")
-        if b"\r" in payload:
-            raise ValidationError(f"{source}:{line_number}: CR is not allowed")
-        try:
-            value = loads(payload.decode("utf-8"), source=f"{source}:{line_number}")
-        except UnicodeDecodeError as exc:
-            raise ValidationError(f"{source}:{line_number}: invalid UTF-8") from exc
-        obj = require_object(value, f"{source}:{line_number}")
-        if dump_bytes(obj) != payload:
-            raise ValidationError(f"{source}:{line_number}: JSON is not canonical")
-        yield obj
+    from io import BytesIO
+
+    for number, line in enumerate(BytesIO(data), 1):
+        yield parse_canonical_line(line, location=f"{source}:{number}")
 
 
 def iter_canonical_jsonl(path: str | Path) -> Iterator[dict[str, JSONValue]]:
     file_path = Path(path)
     try:
-        data = file_path.read_bytes()
+        with file_path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                yield parse_canonical_line(line, location=f"{file_path}:{number}")
     except OSError as exc:
         raise ValidationError(f"cannot read {file_path}: {exc}") from exc
-    yield from iter_canonical_jsonl_bytes(data, source=str(file_path))
 
 
 def write_jsonl(

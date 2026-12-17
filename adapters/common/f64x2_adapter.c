@@ -1,4 +1,5 @@
 #include "f64x2_adapter.h"
+#include "fp_environment.h"
 
 #include <float.h>
 #include <fenv.h>
@@ -292,86 +293,6 @@ static int ioitf_require_i32x4_capacity(ioitf_output* output)
     return output->return_capacity >= (uint64_t)IOITF_I32X4_RESULT_SIZE;
 }
 
-static int ioitf_fe_round(uint32_t mode, int* result)
-{
-    switch (mode) {
-    case IOITF_ROUND_NEAREST_EVEN:
-        *result = FE_TONEAREST;
-        return 1;
-    case IOITF_ROUND_TOWARD_ZERO:
-        *result = FE_TOWARDZERO;
-        return 1;
-    case IOITF_ROUND_TOWARD_POSITIVE:
-        *result = FE_UPWARD;
-        return 1;
-    case IOITF_ROUND_TOWARD_NEGATIVE:
-        *result = FE_DOWNWARD;
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-static uint32_t ioitf_normalize_exceptions(int raised)
-{
-    uint32_t normalized = 0;
-
-    if ((raised & FE_INVALID) != 0) {
-        normalized |= IOITF_FP_INVALID;
-    }
-    if ((raised & FE_DIVBYZERO) != 0) {
-        normalized |= IOITF_FP_DIVIDE_BY_ZERO;
-    }
-    if ((raised & FE_OVERFLOW) != 0) {
-        normalized |= IOITF_FP_OVERFLOW;
-    }
-    if ((raised & FE_UNDERFLOW) != 0) {
-        normalized |= IOITF_FP_UNDERFLOW;
-    }
-    if ((raised & FE_INEXACT) != 0) {
-        normalized |= IOITF_FP_INEXACT;
-    }
-    return normalized;
-}
-
-static int ioitf_observation_save(fenv_t* saved_environment)
-{
-    return fegetenv(saved_environment) == 0;
-}
-
-static int ioitf_observation_begin(uint32_t rounding_mode,
-                                   const fenv_t* saved_environment)
-{
-    int rounding;
-
-    if (!ioitf_fe_round(rounding_mode, &rounding)) {
-        return 0;
-    }
-    if (fesetround(rounding) != 0) {
-        (void)fesetenv(saved_environment);
-        return 0;
-    }
-    if (feclearexcept(FE_ALL_EXCEPT) != 0) {
-        (void)fesetenv(saved_environment);
-        return 0;
-    }
-    return 1;
-}
-
-static int ioitf_observation_end(fenv_t* saved_environment,
-                                 uint32_t* normalized)
-{
-    int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW |
-                              FE_UNDERFLOW | FE_INEXACT);
-    int restored = fesetenv(saved_environment);
-
-    if (raised < 0 || restored != 0) {
-        return 0;
-    }
-    *normalized = ioitf_normalize_exceptions(raised);
-    return 1;
-}
-
 static double ioitf_double_from_bits(uint64_t bits)
 {
     double value;
@@ -452,7 +373,7 @@ int ioitf_execute_add_pd(const ioitf_input* input,
     double a[2];
     double b[2];
     double result[2];
-    fenv_t saved_environment;
+    ns_fp_state saved_environment;
     uint32_t exceptions;
 
     if (captured_exceptions != NULL) {
@@ -476,19 +397,21 @@ int ioitf_execute_add_pd(const ioitf_input* input,
     b[0] = ioitf_double_from_bits(b_bits[0]);
     b[1] = ioitf_double_from_bits(b_bits[1]);
 
-    if (!ioitf_observation_save(&saved_environment)) {
+    if (!ns_fp_save(&saved_environment)) {
         ioitf_runtime_error(output);
-        return IOITF_CALL_OK;
+        return IOITF_CALL_RESOURCE_ERROR;
     }
     callbacks->prepare(native_context, a, b);
-    if (!ioitf_observation_begin(input->rounding_mode, &saved_environment)) {
+    if (!ns_fp_prepare(input->rounding_mode)) {
+        (void)ns_fp_restore(&saved_environment);
         ioitf_runtime_error(output);
-        return IOITF_CALL_OK;
+        return IOITF_CALL_RESOURCE_ERROR;
     }
     callbacks->invoke(native_context);
-    if (!ioitf_observation_end(&saved_environment, &exceptions)) {
+    int measured = ns_fp_read(&exceptions);
+    if (!ns_fp_restore(&saved_environment) || !measured) {
         ioitf_runtime_error(output);
-        return IOITF_CALL_OK;
+        return IOITF_CALL_RESOURCE_ERROR;
     }
     if (captured_exceptions != NULL) {
         *captured_exceptions = exceptions;
@@ -498,8 +421,7 @@ int ioitf_execute_add_pd(const ioitf_input* input,
         ioitf_runtime_error(output);
         return IOITF_CALL_OK;
     }
-    /* The three registered schema-v1 cases do not observe FP exceptions. */
-    output->normalized_fp_exceptions = 0;
+    output->normalized_fp_exceptions = exceptions;
     output->status = IOITF_OUTPUT_OK;
     return IOITF_CALL_OK;
 }
@@ -513,7 +435,7 @@ int ioitf_execute_set1_pd(const ioitf_input* input,
     uint64_t value_bits;
     double value;
     double result[2];
-    fenv_t saved_environment;
+    ns_fp_state saved_environment;
     uint32_t exceptions;
 
     if (captured_exceptions != NULL) {
@@ -533,19 +455,21 @@ int ioitf_execute_set1_pd(const ioitf_input* input,
     }
 
     value = ioitf_double_from_bits(value_bits);
-    if (!ioitf_observation_save(&saved_environment)) {
+    if (!ns_fp_save(&saved_environment)) {
         ioitf_runtime_error(output);
-        return IOITF_CALL_OK;
+        return IOITF_CALL_RESOURCE_ERROR;
     }
     callbacks->prepare(native_context, value);
-    if (!ioitf_observation_begin(input->rounding_mode, &saved_environment)) {
+    if (!ns_fp_prepare(input->rounding_mode)) {
+        (void)ns_fp_restore(&saved_environment);
         ioitf_runtime_error(output);
-        return IOITF_CALL_OK;
+        return IOITF_CALL_RESOURCE_ERROR;
     }
     callbacks->invoke(native_context);
-    if (!ioitf_observation_end(&saved_environment, &exceptions)) {
+    int measured = ns_fp_read(&exceptions);
+    if (!ns_fp_restore(&saved_environment) || !measured) {
         ioitf_runtime_error(output);
-        return IOITF_CALL_OK;
+        return IOITF_CALL_RESOURCE_ERROR;
     }
     if (captured_exceptions != NULL) {
         *captured_exceptions = exceptions;
@@ -555,7 +479,7 @@ int ioitf_execute_set1_pd(const ioitf_input* input,
         ioitf_runtime_error(output);
         return IOITF_CALL_OK;
     }
-    /* The three registered schema-v1 cases do not observe FP exceptions. */
+    /* The set1 bit-copy contract does not observe FP exceptions. */
     output->normalized_fp_exceptions = 0;
     output->status = IOITF_OUTPUT_OK;
     return IOITF_CALL_OK;

@@ -75,6 +75,8 @@ class AdversarialModelTests(unittest.TestCase):
             # Official packs remain nearest-even only. Validate an explicit
             # extension with a captured Intel witness before evaluating it.
             data = copy.deepcopy(case.data)
+            # The captured rounding extension has a value-only oracle.
+            data["environment"]["observe_fp_exceptions"] = False
             data["environment"]["fp_rounding_modes"] = sorted({"nearest_even", rounding})
             data["regressions"] = {"captured-rounding.v1": {
                 "input_id": record["input_id"],

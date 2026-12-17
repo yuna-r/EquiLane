@@ -34,6 +34,7 @@ jobs:
         shell: bash
         env:
           EQUILANE_GIT_COMMIT: ${{ github.sha }}
+          EQUILANE_CI_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           EQUILANE_JOBS: '2'
           EQUILANE_PROFILE: adversarial
         run: |
@@ -47,6 +48,45 @@ jobs:
             echo "::warning::Verification encountered test or infrastructure errors; publishing the incomplete report."
           fi
           exit 0
+      - name: Make the container's private output readable by the runner
+        if: always()
+        run: |
+          sudo chown -R --no-dereference "$(id -u):$(id -g)" artifacts/docker-ci
+          if [ -f artifacts/docker-ci/traceability-report.json ]; then
+            sha256sum artifacts/docker-ci/traceability.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Validate runner-attempt.json independently for each missing manifest
+        if: always() && hashFiles('artifacts/docker-ci/images/intel.id') != ''
+        run: |
+          image=$(cat artifacts/docker-ci/images/intel.id)
+          status=0
+          docker run --rm -v "$PWD/artifacts/docker-ci:/results:ro" "$image" \
+            sh docker/check_native_output.sh /results 10_official_suite/cases \
+            intel openpower arm riscv riscv-vlen256 || status=$?
+          docker run --rm -v "$PWD/artifacts/docker-ci:/results:ro" "$image" \
+            sh docker/check_native_output.sh /results/avx 10_official_suite/avx intel openpower || status=$?
+          exit "$status"
+      - name: Upload traceability, JUnit and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-evidence
+          path: |
+            artifacts/docker-ci/traceability*.json
+            artifacts/docker-ci/vectors/
+            artifacts/docker-ci/native/intel/
+            artifacts/docker-ci/native/openpower/
+            artifacts/docker-ci/canonical/*/junit.xml
+            artifacts/docker-ci/canonical/*/summary.json
+            artifacts/docker-ci/canonical/*/failures/
+            artifacts/docker-ci/canonical/*/differences.jsonl
+            artifacts/docker-ci/canonical/*/reference-error.json
+            artifacts/docker-ci/native/*/runner-attempt.json
+            artifacts/docker-ci/native-tests/*/ctest.xml
+            artifacts/docker-ci/avx/canonical/
+            artifacts/docker-ci/avx/native/*/runner-attempt.json
+            artifacts/docker-ci/launcher-errors/
+          if-no-files-found: error
       - name: Export public report files
         if: always()
         run: |

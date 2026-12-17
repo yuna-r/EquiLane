@@ -35,7 +35,16 @@ comparison:
 
 environment:
   fp_rounding_modes: [nearest_even]
-  observe_fp_exceptions: false
+  observe_fp_exceptions: true
+
+regressions:
+  fp-invalid.v1:
+    input_id: "1996d71f595b37f29c56c49c0c18dd27e92a833774d90a4514a72ba8ba7327b2"
+    expected_intel:
+      status: ok
+      observed:
+        fp_exceptions: [invalid]
+        return: {"bits": "0x00000000", "element": "i32"}
 
 tags: [endianness-sensitive, nan-sensitive, signed-zero-sensitive]
 """

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from typing import Sequence
 
@@ -133,11 +135,32 @@ def _generate_vectors(args: argparse.Namespace) -> int:
 
 
 def _validate_artifact(args: argparse.Namespace) -> int:
-    from .artifacts import validate_input_artifact, validate_result_artifact
+    from .artifacts import validate_input_artifact, validate_result_artifact, validate_runner_attempt
+
+    if args.kind == "attempt":
+        attempt = validate_runner_attempt(args.manifest)
+        if args.input is not None:
+            if attempt["failure_stage"] == "input_validation":
+                from .canonical import sha256_file
+                directory = args.input if args.input.is_dir() else args.input.parent
+                try:
+                    digest = sha256_file(directory / "test-vectors.jsonl")
+                except ValidationError:
+                    digest = None
+                if digest != attempt.get("candidate_input_sha256"):
+                    raise ValidationError("runner attempt candidate input hash mismatch")
+            else:
+                cases, isa = _contracts(args)
+                inputs = validate_input_artifact(args.input, cases, isa, stream=True)
+                attempt = validate_runner_attempt(args.manifest, input_artifact=inputs)
+        _print({"kind": "attempt", "manifest": str(args.manifest), "role": attempt["runner"]["role"],
+                "status": attempt["outcome"], "failure_stage": attempt["failure_stage"],
+                "diagnostic": attempt["diagnostic"]})
+        return EXIT_RUNNER
 
     cases, isa = _contracts(args)
     if args.kind == "input":
-        artifact = validate_input_artifact(args.manifest, cases, isa)
+        artifact = validate_input_artifact(args.manifest, cases, isa, stream=True)
         _print(
             {
                 "kind": "input",
@@ -149,7 +172,7 @@ def _validate_artifact(args: argparse.Namespace) -> int:
         return EXIT_MATCH
     if args.input is None:
         raise ValidationError("--input is required when validating a result artifact")
-    input_artifact = validate_input_artifact(args.input, cases, isa)
+    input_artifact = validate_input_artifact(args.input, cases, isa, stream=True)
     try:
         artifact = validate_result_artifact(
             args.manifest, cases, isa, input_artifact=input_artifact
@@ -217,6 +240,7 @@ def _compare_results(args: argparse.Namespace) -> int:
         cases=cases,
         isa_registry=isa,
         input_manifest=args.input,
+        stream=True,
         intel_manifest=args.intel,
         openpower_manifest=_target_manifest(args),
         target_role=args.target_role,
@@ -233,6 +257,7 @@ def _compare_results(args: argparse.Namespace) -> int:
         from .showcase import write_showcase_report
         inputs = context.input_artifact
         report_summary = dict(read_canonical_json(result.files.summary_path))
+        report_summary["case_input_counts"] = dict(Counter(str(r["case_id"]) for r in inputs.records))
         execution_counts = {"execution_errors": 0, "unsupported": 0, "invalid_inputs": 0}
         native_findings = []
         native_findings_total = 0
@@ -260,7 +285,7 @@ def _compare_results(args: argparse.Namespace) -> int:
         report_summary["native_findings"] = native_findings
         report_summary["native_findings_total"] = native_findings_total
         report = write_showcase_report(
-            args.output / "showcase.html", cases=cases,
+            args.output / "showcase.html", cases=[cases.get(key) for key in inputs.case_ids],
             summary=report_summary,
             profile=str(inputs.manifest["profile"]),
             seed=str(inputs.manifest.get("seed", next((r["generation"]["seed"] for r in inputs.records
@@ -349,12 +374,10 @@ def _verify_replay(args: argparse.Namespace) -> int:
 
 
 def _native_run(args: argparse.Namespace) -> int:
-    from .artifacts import validate_input_artifact
     from .native import run_native
 
-    cases, isa = _contracts(args)
-    inputs = validate_input_artifact(args.input, cases, isa)
-    result = run_native(input_artifact=inputs, cases=cases, isa_registry=isa,
+    cases, isa = _contract_paths(args)
+    result = run_native(input_artifact=args.input, cases=cases, isa_registry=isa,
                         role=args.role, output=args.output, library=args.library,
                         compiler=args.compiler, timeout=args.timeout, jobs=args.jobs)
     errors = sum(record["status"] != "ok" for record in result.records)
@@ -369,7 +392,7 @@ def _validate_native_trace(args: argparse.Namespace) -> int:
     from .artifacts import validate_input_artifact
     from .native_traceability import validate_traceability
     cases,isa=_contracts(args)
-    inputs=validate_input_artifact(args.input,cases,isa)
+    inputs=validate_input_artifact(args.input,cases,isa,stream=True)
     trace=validate_traceability(args.output,input_artifact=inputs,cases=cases,isa_registry=isa,role=args.role)
     _print({"status":"valid","role":args.role,"case_count":len(trace["cases"]),
             "result_sha256":trace["result_sha256"]})
@@ -385,11 +408,15 @@ def _fixture_replay(args: argparse.Namespace) -> int:
     from .fixture import run_fixture
     from .replay import load_failure_bundle
 
+    from .native_replay import project_replay_cases, replay_native, validate_local_isa
+
+    suite, isa_path = _contract_paths(args)
+    local_isa = load_isa_registry(isa_path)
+    # An explicit --cases selection always takes priority over project packs.
+    local_cases = load_case_definitions(suite, isa_registry=local_isa) if args.cases else suite
     if not args.i_understand_this_is_not_native_evidence:
-        from .native_replay import replay_native
-        local_cases, _ = _contracts(args)
         result = replay_native(failure=args.failure, role=args.role, output=args.output,
-                               local_cases=local_cases, library=args.library,
+                               local_cases=local_cases, local_isa=local_isa, library=args.library,
                                compiler=args.compiler, timeout=args.timeout, jobs=args.jobs)
         errors = sum(record["status"] != "ok" for record in result.records)
         _print({"status": "native_replay_complete" if not errors else "native_replay_failed",
@@ -402,7 +429,9 @@ def _fixture_replay(args: argparse.Namespace) -> int:
     output = Path(args.output)
     if any((output / target.manifest_file).exists() for target in TARGETS.values()):
         raise ValidationError("replay output already contains a result manifest; use a fresh directory")
-    local_cases, _ = _contracts(args)
+    validate_local_isa(bundle, local_isa)
+    if isinstance(local_cases, Path):
+        local_cases = project_replay_cases(bundle, local_cases, local_isa)
     models = {}
     for embedded in bundle.cases:
         local = local_cases.get(embedded.id)
@@ -420,13 +449,13 @@ def _fixture_replay(args: argparse.Namespace) -> int:
     result = run_fixture(
         input_artifact=bundle.input_artifact,
         cases=replay_cases,
-        isa_registry=bundle.isa_registry,
+        isa_registry=local_isa,
         role=args.role,
         output=output,
         jobs=args.jobs,
     )
     validated = validate_result_artifact(
-        result.manifest_path, bundle.cases, bundle.isa_registry,
+        result.manifest_path, bundle.cases, local_isa,
         input_artifact=bundle.input_artifact,
     )
     if not validated.development_fixture:
@@ -556,6 +585,7 @@ def _development_check(args: argparse.Namespace) -> int:
     with progress.stage(next_step, report_label):
         summary = read_canonical_json(comparison / "summary.json")
         assert isinstance(summary, dict)
+        summary["case_input_counts"] = dict(Counter(str(r["case_id"]) for r in inputs.records))
         metrics = collect_verification_metrics(cases, summary)
         result: dict[str, JSONValue] = {
             "artifacts": str(output),
@@ -845,7 +875,7 @@ def _parser() -> argparse.ArgumentParser:
 
     validate = subcommands.add_parser("validate-artifact")
     _add_contract_arguments(validate)
-    validate.add_argument("--kind", choices=("input", "result"), required=True)
+    validate.add_argument("--kind", choices=("input", "result", "attempt"), required=True)
     validate.add_argument("--manifest", required=True, type=Path)
     validate.add_argument("--input", type=Path)
     validate.set_defaults(handler=_validate_artifact)
@@ -899,7 +929,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     compare.add_argument("--allow-development-fixtures", action="store_true")
     compare.add_argument("--failure-limit", type=int,
-                         help="maximum standalone replay bundles; all differences remain in JSONL (adversarial default: 128)")
+                         help="maximum standalone replay bundles; all differences remain in JSONL (default: unlimited)")
     compare.add_argument("--showcase-report", action="store_true", help="write the searchable HTML report from these validated artifacts")
     compare.set_defaults(handler=_compare_results)
 
@@ -934,6 +964,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except EquiLaneError as exc:
         print(f"{COMMAND}: {exc}", file=sys.stderr)
         return exc.exit_code
+    except sqlite3.Error as exc:
+        print(f"{COMMAND}: artifact snapshot error: {exc}", file=sys.stderr)
+        return EXIT_RUNNER
     except OSError as exc:
         print(f"{COMMAND}: operating-system error: {exc}", file=sys.stderr)
         return EXIT_RUNNER

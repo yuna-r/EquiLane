@@ -21,8 +21,8 @@ from equilane.compare import compare_result_records
 from equilane.errors import RunnerError, ValidationError
 from equilane.fixture import run_fixture
 from equilane.generator import generate_artifact
-from equilane.isa import load_isa_registry
-from equilane.native_replay import local_replay_cases, replay_native
+from equilane.isa import load_isa_registry, validate_isa_registry
+from equilane.native_replay import local_replay_cases, project_replay_cases, replay_native
 from equilane.replay import load_failure_bundle
 from equilane.report import write_failure_bundle
 from equilane.targets import TARGETS
@@ -75,6 +75,20 @@ class NativeReplayTests(unittest.TestCase):
             cases=self.cases, isa_registry=self.isa, input_record=record, comparison=comparison,
         )
         self.bundle = load_failure_bundle(self.bundle_path)
+
+    def test_project_replay_selects_trusted_avx_pack_for_256_bit_bundles(self):
+        suite = PROJECT / "10_official_suite/cases"
+        wide = load_case_definitions(suite.with_name("avx"), isa_registry=self.isa)
+        self.assertEqual(len(wide), 5)
+        for case in wide:
+            with self.subTest(case=case.id):
+                embedded = load_case_definitions(case.source_path, isa_registry=self.isa)
+                bundle = replace(self.bundle, cases=embedded)
+                selected = project_replay_cases(bundle, suite, self.isa)
+                self.assertEqual(local_replay_cases(bundle, selected).get(case.id).source_path, case.source_path)
+                separate = project_replay_cases(bundle, suite / "add-f64x2.py", self.isa)
+                with self.assertRaises(ValidationError):
+                    local_replay_cases(bundle, separate)
 
     def test_replay_passes_authenticated_data_and_trusted_local_source_only(self):
         # A bundle may contain arbitrary extra files; none are executable input.
@@ -133,6 +147,27 @@ class NativeReplayTests(unittest.TestCase):
              self.assertRaisesRegex(ValidationError, "local contract differs"):
             replay_native(failure=self.bundle_path, role="intel", output=self.root / "native", local_cases=local)
         execute.assert_not_called()
+
+    def test_changed_detector_or_implication_rejected_before_native_execution(self):
+        for key, value in (("detector", {"id": "new.probe", "version": 2}), ("implies", [])):
+            data = copy.deepcopy(self.isa.data)
+            next(row for row in data["tokens"] if row["token"] == "vsx")[key] = value
+            with self.subTest(field=key), patch("equilane.native_replay._execute_native") as execute:
+                with self.assertRaisesRegex(ValidationError, "used ISA"):
+                    replay_native(failure=self.bundle_path, role="intel", output=self.root / "native",
+                                  local_cases=self.cases, local_isa=validate_isa_registry(data))
+                execute.assert_not_called()
+
+    def test_unused_isa_change_allowed_and_recorded_by_runner(self):
+        data = copy.deepcopy(self.isa.data)
+        next(row for row in data["tokens"] if row["token"] == "avx")["detector"]["version"] += 1
+        local = validate_isa_registry(data)
+        with patch("equilane.native_replay._execute_native") as execute, \
+                patch("equilane.native_replay.validate_result_artifact",
+                      return_value=SimpleNamespace(development_fixture=False, role="intel")):
+            replay_native(failure=self.bundle_path, role="intel", output=self.root / "native",
+                          local_cases=self.cases, local_isa=local)
+        self.assertEqual(execute.call_args.kwargs["isa_registry"].sha256, local.sha256)
 
     def test_old_optional_binding_projection_keeps_its_authenticated_contract(self):
         original = next(iter(self.bundle.cases))

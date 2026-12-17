@@ -6,8 +6,10 @@ case symbol and the existing artifact validator checks the completion marker.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from collections.abc import Sequence
 import ctypes as ct
+from dataclasses import dataclass
+from itertools import islice
 import json
 import math
 import multiprocessing as mp
@@ -16,18 +18,24 @@ import os
 from pathlib import Path
 import platform
 import re
-import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from typing import Callable
 
-from .artifacts import InputArtifact, ResultArtifact, validate_result_artifact
-from .canonical import atomic_write, dump_bytes, loads, remove_completion_marker, sha256_bytes, utf16_sort_key, write_jsonl
+from ._snapshot import IndexedRecords
+from .artifacts import (
+    InputArtifact, ResultArtifact, _resolve_registries, _revalidate_input_snapshot, validate_input_artifact,
+)
+from .canonical import (
+    atomic_write, dump_bytes, loads, remove_completion_marker, sha256_bytes, sha256_file, utf16_sort_key,
+    write_jsonl,
+)
 from .cases import CaseRegistry
 from .errors import RunnerError, UnsupportedError, ValidationError
-from .isa import ISARegistry, project_used_isa
-from .records import FP_EXCEPTION_ORDER, validate_input_record, validate_result_record
+from .isa import ISARegistry
+from .records import FP_EXCEPTION_ORDER, validate_result_record
 from .targets import FP_CONTROL_KEYS, TARGETS
 
 
@@ -58,11 +66,14 @@ class NativeRunResult:
     record_count: int
     sha256: str
     manifest: dict
-    records: tuple[dict, ...]
+    records: Sequence[dict]
 
     def as_validated_artifact(self) -> ResultArtifact:
+        by_id = self.records.by_id if isinstance(self.records, IndexedRecords) else {
+            str(r["input_id"]): r for r in self.records
+        }
         return ResultArtifact(self.manifest_path, self.results_path, self.manifest,
-                              {str(r["input_id"]): r for r in self.records}, self.records,
+                              by_id, self.records,
                               str(self.manifest["runner"]["role"]), False, self.record_count, self.sha256, True)
 
 
@@ -191,6 +202,8 @@ def _probe_process(library):
     function.argtypes=[ct.c_void_p,ct.c_size_t]; function.restype=ct.c_int
     buffer=ct.create_string_buffer(8192)
     code=function(buffer,len(buffer))
+    if code == 2:
+        raise SystemExit(2)  # CPU lacks required baseline ISA.
     if code: raise RunnerError(f"native CPU/FP behavioral preflight failed: {code}")
     observation=json.loads(buffer.value)
     libraries=[]
@@ -206,14 +219,19 @@ def _probe_process(library):
 
 
 def _preflight(library, output, timeout):
+    command = [sys.executable, "-m", "equilane.native", "--probe", str(library)]
+    # Forked workers inherit qemu-user from the Docker launcher. An exec of
+    # Python would go through binfmt again and could select another emulator.
+    if os.environ.get("EQUILANE_QEMU_X86_64") == "1":
+        command.insert(0, "/usr/local/bin/qemu-x86_64")
     try:
-        result=subprocess.run([sys.executable,"-m","equilane.native","--probe",str(library)],
-                              capture_output=True,text=True,timeout=max(30,timeout))
+        result=subprocess.run(command, capture_output=True,text=True,timeout=max(30,timeout))
     except (OSError,subprocess.TimeoutExpired) as exc:
         raise RunnerError(f"native preflight worker failed: {exc}") from exc
-    atomic_write(output/"preflight.log",(result.stdout+result.stderr).encode())
+    atomic_write(output/"preflight.log",(json.dumps(command)+"\n"+result.stdout+result.stderr).encode())
     if result.returncode:
-        raise UnsupportedError(f"CPU/FP preflight did not pass ({result.returncode}): {result.stderr[-1500:]}")
+        error = UnsupportedError if result.returncode == 2 else RunnerError
+        raise error(f"CPU/FP preflight did not pass ({result.returncode}): {result.stderr[-1500:]}")
     try: observation=json.loads(result.stdout)
     except ValueError as exc: raise RunnerError("native preflight emitted invalid JSON") from exc
     if not isinstance(observation,dict): raise RunnerError("native preflight emitted a non-object result")
@@ -229,7 +247,7 @@ def _preflight(library, output, timeout):
         values=observation[key]
         if not isinstance(values,list) or not values or any(not isinstance(v,str) or not v for v in values) or len(set(values))!=len(values):
             raise RunnerError("native preflight has invalid "+key)
-    if observation["fp_exception_flags"]!=FP_EXCEPTION_ORDER or set(observation["rounding_modes"])!=set(ROUNDINGS):
+    if observation["fp_exception_flags"]!=FP_EXCEPTION_ORDER or observation["rounding_modes"]!=sorted(ROUNDINGS):
         raise RunnerError("native preflight did not measure every rounding mode and FP exception")
     libraries=observation["loaded_libraries"]
     if not isinstance(libraries,list) or not libraries: raise RunnerError("native preflight is missing loaded library evidence")
@@ -262,10 +280,18 @@ def _call(function, case, record, role):
     start=time.perf_counter_ns()
     call_status=function(ct.byref(argument),ct.byref(output))
     elapsed=time.perf_counter_ns()-start
+    if call_status not in (0, 1, 2, 3):
+        raise RunnerError(f"unknown ABI call code: {call_status}")
+    if output.normalized_fp_exceptions and (
+        call_status or output.status or not case.environment["observe_fp_exceptions"]
+    ):
+        raise RunnerError("unexpected ABI FP exception flags")
     if call_status:
         result=_error(record,role,"infrastructure_error","abi_call_"+str(call_status))
     elif output.status:
-        status={1:"unsupported",2:"invalid_input",3:"runtime_error"}.get(output.status,"runtime_error")
+        if output.status not in (1, 2, 3) or output.return_size or output.effects_size:
+            raise RunnerError("invalid ABI error status or output sizes")
+        status={1:"unsupported",2:"invalid_input",3:"runtime_error"}[output.status]
         result=_error(record,role,status,"abi_output_"+str(output.status))
     else:
         if output.return_size>len(returned) or output.effects_size>len(effects):
@@ -297,15 +323,15 @@ def _batch(library,case,records,role,connection):
         function.argtypes=[ct.POINTER(ABIInput),ct.POINTER(ABIOutput)]; function.restype=ct.c_int
         for record in records:
             connection.send(("started",record["input_id"]))
-            try: result=_call(function,case,record,role)
-            except Exception: result=_error(record,role,"infrastructure_error","invalid_worker_output")
+            result=_call(function,case,record,role)
             connection.send(("result",result))
     except Exception as exc:
         connection.send(("worker_error",str(exc)))
     finally: connection.close()
 
 
-def _execute(library, cases, records, role, timeout, jobs, progress):
+def _execute(library, cases, records, role, timeout, jobs, progress, unavailable=()):
+    """Execute one bounded window, grouping by symbol for worker isolation."""
     groups={}
     for record in records: groups.setdefault(str(record["case_id"]),[]).append(record)
     pending=deque((cases.get(case_id),batch) for case_id,batch in groups.items())
@@ -318,39 +344,53 @@ def _execute(library, cases, records, role, timeout, jobs, progress):
         while pending or active:
             while pending and len(active)<jobs:
                 case,batch=pending.popleft()
-                if role not in case.target_roles:
-                    for record in batch: store(_error(record,role,"unsupported","target_binding_unavailable"))
+                if role not in case.target_roles or case.id in unavailable:
+                    code = "required_isa_unavailable" if case.id in unavailable else "target_binding_unavailable"
+                    for record in batch: store(_error(record,role,"unsupported",code))
                     continue
                 parent,child=context.Pipe(duplex=False)
                 process=context.Process(target=_batch,args=(library,case,batch,role,child))
                 process.start(); child.close()
                 active[parent]={"process":process,"case":case,"batch":batch,"current":None,
-                                "started":time.monotonic(),"done":set()}
+                                "started":time.monotonic(),"done":set(),
+                                "by_id":{r["input_id"]: r for r in batch}}
             ready=wait(list(active),timeout=0.05) if active else []
             for connection in ready:
                 state=active[connection]
                 try: kind,value=connection.recv()
                 except EOFError: kind,value="eof",None
-                if kind=="started": state["current"]=value; state["started"]=time.monotonic()
+                if kind=="started":
+                    if value not in state["by_id"] or value in state["done"] or state["current"] is not None:
+                        raise RunnerError("worker input identity changed")
+                    state["current"]=value; state["started"]=time.monotonic()
                 elif kind=="result":
                     input_id=str(value["input_id"])
-                    expected=next((r for r in state["batch"] if r["input_id"]==input_id),None)
-                    if expected is None or input_id in state["done"]: raise RunnerError("worker input identity changed")
+                    expected=state["by_id"].get(input_id)
+                    if expected is None or input_id != state["current"]:
+                        raise RunnerError("worker input identity changed")
                     validate_result_record(value,state["case"],role=role,input_record=expected)
                     state["done"].add(input_id); state["current"]=None; store(value)
-                elif kind in {"eof","worker_error"}: state["closed"]=True
+                    state["started"] = time.monotonic()
+                elif kind=="eof": state["closed"]=True
+                elif kind=="worker_error": raise RunnerError(f"native worker failed: {value}")
+                else: raise RunnerError("invalid native worker response")
             for connection,state in list(active.items()):
                 process=state["process"]
                 timed_out=time.monotonic()-state["started"]>timeout
                 if not timed_out and not state.get("closed") and process.is_alive(): continue
-                # Drain queued results before interpreting a normal process exit.
-                if not timed_out and not state.get("closed") and connection.poll(): continue
+                # Drain queued notifications before deciding an idle worker
+                # has failed. A pending "started" identifies the next call.
+                if (not timed_out or state["current"] is None) and not state.get("closed") and connection.poll():
+                    continue
                 if timed_out and process.is_alive(): process.kill()
                 process.join(timeout=1)
                 if process.is_alive(): process.kill(); process.join()
                 remaining=[r for r in state["batch"] if r["input_id"] not in state["done"]]
                 if remaining:
-                    current=next((r for r in remaining if r["input_id"]==state["current"]),remaining[0])
+                    if state["current"] is None:
+                        reason = "timed out" if timed_out else "exited"
+                        raise RunnerError(f"native worker {reason} with no active input")
+                    current = state["by_id"][state["current"]]
                     if timed_out: status,code="runtime_error","execution_timeout"
                     elif process.exitcode is not None and process.exitcode<0:
                         status,code="signal","signal_"+str(-process.exitcode)
@@ -366,46 +406,178 @@ def _execute(library, cases, records, role, timeout, jobs, progress):
     return [results[str(record["input_id"])] for record in records]
 
 
-def run_native(*, input_artifact: InputArtifact, cases: CaseRegistry, isa_registry: ISARegistry,
-               role: str, output: Path, library=None, compiler="clang", timeout=5.0, jobs=1,
-               progress: Callable[[int],None] | None=None) -> NativeRunResult:
-    if role not in TARGETS: raise ValidationError("unknown native target role")
-    if type(jobs) is not int or jobs<1: raise ValidationError("native jobs must be a positive integer")
-    if isinstance(timeout,bool) or not isinstance(timeout,(int,float)) or not math.isfinite(timeout) or timeout<=0:
-        raise ValidationError("native timeout must be a finite positive number")
-    architecture={"arm64":"aarch64","amd64":"x86_64","powerpc64le":"ppc64le"}.get(platform.machine(),platform.machine())
-    if platform.system()!="Linux" or architecture!=TARGETS[role].architecture or sys.byteorder!="little" or ct.sizeof(ct.c_long)!=8:
-        raise UnsupportedError(f"native {role} requires Linux/{TARGETS[role].architecture} LP64 little-endian; use its Docker platform")
-    records=tuple(input_artifact.records)
-    if not records: raise ValidationError("native input artifact is empty")
-    for record in records: validate_input_record(record,cases.get(str(record["case_id"])))
-    output=Path(output).resolve(); output.mkdir(parents=True,exist_ok=True)
-    manifest_path=output/TARGETS[role].manifest_file
-    remove_completion_marker(manifest_path)
-    remove_completion_marker(output/"native-traceability.json")
-    if library is None: library,evidence=build_native(cases,role,output/"build",compiler=compiler)
-    else: library,evidence=_load_build(library,cases,role)
-    evidence_bytes=dump_bytes(evidence,newline=True)
-    atomic_write(output/"native-build-evidence.json",evidence_bytes)
-    observation=_preflight(library,output,timeout)
-    controls=observation["boolean_controls"]
-    if set(controls)!=set(FP_CONTROL_KEYS[architecture]) or any(type(v)is not bool or v for v in controls.values()):
-        raise UnsupportedError("native hardware FP controls do not match IEEE mode")
-    available=observation["available_isa"]
-    for case in cases:
-        if role in case.target_roles and not set(isa_registry.closure(case.required_isa(role),architecture=architecture)).issubset(available):
-            raise UnsupportedError("native instruction requirements did not pass the CPU probe")
-    roundings=sorted({r["environment"]["rounding"] for r in records},key=utf16_sort_key)
-    if not set(roundings).issubset(observation["rounding_modes"]): raise UnsupportedError("native rounding modes unavailable")
-    results=_execute(library,cases,records,role,float(timeout),min(jobs,len(cases)),progress)
-    results_path=output/TARGETS[role].results_file
-    count,length,digest=write_jsonl(results_path,results)
-    ids={str(r["case_id"]) for r in records}
-    used=project_used_isa(isa_registry,[cases.get(i) for i in sorted(ids,key=utf16_sort_key)])
-    probe_id="native-controls.v1"
-    probe_suite=[{"id":probe_id,"version":1,"implementation_id":"equilane.native.behavioral.v1",
-                  "architecture":architecture,"expected":{"boolean_controls":controls,
-                  "rounding_modes":observation["rounding_modes"],"fp_exception_flags":observation["fp_exception_flags"]}}]
+def _probe_report(architecture: str, status: str) -> dict:
+    # Expectations are fixed by the implementation, never copied from a
+    # failing probe. A crashed probe still has a verifiable suite identity.
+    probe_id = "native-controls.v2"
+    suite = [{
+        "id": probe_id, "version": 2, "implementation_id": "equilane.native.behavioral.v2",
+        "architecture": architecture, "expected": {
+            "boolean_controls": {key: False for key in FP_CONTROL_KEYS[architecture]},
+            "rounding_modes": sorted(ROUNDINGS), "fp_exception_flags": FP_EXCEPTION_ORDER,
+        },
+    }]
+    return {"probe_suite": suite, "probe_suite_sha256": sha256_bytes(dump_bytes(suite, newline=True)),
+            "probes": [{"id": probe_id, "status": status}], "status": status}
+
+
+@dataclass
+class _Invocation:
+    runner: dict
+    stage: str = "input_validation"
+    inputs: InputArtifact | None = None
+    build_complete: bool = False
+
+    def failure(self, source, error) -> dict:
+        code = {
+            "input_validation": "input_validation_failed",
+            "preflight": "preflight_probe_failed",
+            "execution": "execution_failed",
+            "finalization": "finalization_failed",
+        }[self.stage]
+        if self.stage == "preflight" and not self.build_complete:
+            code = "native_build_failed"
+        if isinstance(error, UnsupportedError):
+            code = "platform_unsupported"
+        elif isinstance(error, KeyboardInterrupt):
+            code = "interrupted"
+        attempt = {
+            "artifact_type": "ioitf.runner-attempt", "complete": True, "schema_version": 1,
+            "outcome": "infrastructure_error", "failure_stage": self.stage,
+            "diagnostic": {"code": code}, "runner": self.runner,
+        }
+        if self.stage == "input_validation":
+            if isinstance(source, InputArtifact):
+                candidate = source.vectors_path
+            else:
+                path = Path(source)
+                candidate = (path if path.is_dir() else path.parent) / "test-vectors.jsonl"
+            try:
+                attempt["candidate_input_sha256"] = sha256_file(candidate)
+            except ValidationError:
+                pass  # No readable candidate bytes, so no digest can be asserted.
+            return attempt
+        assert self.inputs is not None
+        failed = self.stage == "preflight"
+        report = _probe_report(TARGETS[self.runner["role"]].architecture, "failed" if failed else "passed")
+        attempt.update({
+            "input_sha256": self.inputs.sha256,
+            "case_definitions_sha256": self.inputs.case_definitions_sha256,
+            "used_isa_contract_sha256": self.inputs.used_isa_contract.sha256,
+            "preflight": report,
+        })
+        if failed:
+            attempt["failure_probe_id"] = report["probes"][0]["id"]
+        return attempt
+
+
+def _stream_results(library, cases, records, role, timeout, jobs, progress, unavailable, invocation):
+    """Bound worker queues and reordering independently of input size."""
+    iterator = iter(records)
+    completed = 0
+    window = min(2048, 256 * jobs)
+    while True:
+        invocation.stage = "execution"
+        batch = list(islice(iterator, window))
+        if not batch:
+            invocation.stage = "finalization"
+            return
+        update = (lambda n: progress(completed + n)) if progress else None
+        results = _execute(library, cases, batch, role, timeout, jobs, update, unavailable)
+        if len(results) != len(batch):
+            raise RunnerError("native worker lost input results")
+        completed += len(results)
+        # write_jsonl serializes each yielded record in this phase.
+        invocation.stage = "finalization"
+        yield from results
+
+
+def _clear_run(output, role):
+    for filename in (TARGETS[role].manifest_file, "native-traceability.json", "runner-attempt.json",
+                     TARGETS[role].results_file):
+        remove_completion_marker(output / filename)
+
+
+def run_native(*, input_artifact: str | Path | InputArtifact, cases: str | Path | CaseRegistry,
+               isa_registry: str | Path | ISARegistry, role: str, output: Path,
+               library=None, compiler="clang", timeout=5.0, jobs=1,
+               progress: Callable[[int], None] | None = None) -> NativeRunResult:
+    """Stream a validated snapshot and publish a result or a failed attempt."""
+    if role not in TARGETS:
+        raise ValidationError("unknown native target role")
+    output = Path(output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    _clear_run(output, role)
+    invocation = _Invocation({"abi_version": 1, "role": role, "build_id": "equilane-native:" + role})
+    try:
+        if type(jobs) is not int or jobs < 1:
+            raise ValidationError("native jobs must be a positive integer")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValidationError("native timeout must be a finite positive number")
+        cases, isa_registry = _resolve_registries(cases, isa_registry)
+        if isinstance(input_artifact, InputArtifact):
+            inputs = _revalidate_input_snapshot(input_artifact, cases, isa_registry, stream=True)
+        else:
+            inputs = validate_input_artifact(input_artifact, cases, isa_registry, stream=True)
+        invocation.inputs = inputs
+        invocation.stage = "preflight"
+        architecture = {"arm64": "aarch64", "amd64": "x86_64", "powerpc64le": "ppc64le"}.get(
+            platform.machine(), platform.machine()
+        )
+        if (platform.system() != "Linux" or architecture != TARGETS[role].architecture
+                or sys.byteorder != "little" or ct.sizeof(ct.c_long) != 8):
+            raise UnsupportedError(
+                f"native {role} requires Linux/{TARGETS[role].architecture} LP64 little-endian; use its Docker platform"
+            )
+        if library is None:
+            library, evidence = build_native(cases, role, output / "build", compiler=compiler)
+        else:
+            library, evidence = _load_build(library, cases, role)
+        invocation.runner["build_id"] += ":" + evidence["binary_sha256"]
+        invocation.build_complete = True
+        observation = _preflight(library, output, timeout)
+        controls = observation["boolean_controls"]
+        if set(controls) != set(FP_CONTROL_KEYS[architecture]) or any(v is not False for v in controls.values()):
+            raise RunnerError("native hardware FP controls do not match IEEE mode")
+        available = observation["available_isa"]
+        unavailable = {
+            case.id for case in cases if role in case.target_roles
+            and not set(isa_registry.closure(case.required_isa(role), architecture=architecture)).issubset(available)
+        }
+        roundings = sorted({r["environment"]["rounding"] for r in inputs.records}, key=utf16_sort_key)
+        if not set(roundings).issubset(observation["rounding_modes"]):
+            raise RunnerError("native rounding modes unavailable")
+        invocation.stage = "finalization"
+        with TemporaryDirectory(dir=output, prefix=".native-") as temporary:
+            staging = Path(temporary)
+            results = _stream_results(library, cases, inputs.records, role, float(timeout), min(jobs, len(cases)),
+                                      progress, unavailable, invocation)
+            count, length, digest = write_jsonl(staging / TARGETS[role].results_file, results)
+            return _publish(output, staging, invocation, cases, isa_registry, evidence,
+                            observation, roundings, timeout, count, length, digest)
+    except (Exception, KeyboardInterrupt) as error:
+        _clear_run(output, role)
+        atomic_write(output / "runner-attempt.json", dump_bytes(invocation.failure(input_artifact, error), newline=True))
+        raise
+
+
+def _publish(output, staging, invocation, cases, isa_registry, evidence, observation, roundings,
+             timeout, count, length, digest):
+    from .native_traceability import _validated_trace, input_id_summaries
+
+    role = invocation.runner["role"]
+    architecture = TARGETS[role].architecture
+    input_artifact = invocation.inputs
+    ids = input_artifact.case_ids
+    available = observation["available_isa"]
+    controls = observation["boolean_controls"]
+    manifest_path = output / TARGETS[role].manifest_file
+    results_path = output / TARGETS[role].results_file
+    evidence_bytes = dump_bytes(evidence, newline=True)
+    atomic_write(staging / "native-build-evidence.json", evidence_bytes)
+    observations = (output / "preflight-observations.json").read_bytes()
+    atomic_write(staging / "preflight-observations.json", observations)
+    summaries = input_id_summaries(input_artifact.records)
     unit_ids=sorted([u["id"] for u in evidence["build_units"]],key=utf16_sort_key)
     environment={"architecture":architecture,"os":"linux","endianness":"little",
                  "cpu_model":os.environ.get("QEMU_CPU") or platform.processor() or architecture,
@@ -417,23 +589,18 @@ def run_native(*, input_artifact: InputArtifact, cases: CaseRegistry, isa_regist
                          "loaded_libraries":observation["loaded_libraries"]}}
     if role=="openpower": environment["vector_semantics"]={"altivec_src_compat":"gcc","element_reg_order":"little"}
     manifest={"schema_version":1,"artifact_type":"ioitf.runner-results","complete":True,
-              "case_definitions_sha256":cases.projected_sha256(ids),"input_sha256":input_artifact.sha256,
-              "isa_registry_sha256":isa_registry.sha256,"used_isa_contract_sha256":used.sha256,
-              "runner":{"abi_version":1,"role":role,"build_id":"equilane-native:"+role+":"+evidence["binary_sha256"]},
-              "environment":environment,"preflight":{"probe_suite":probe_suite,
-                "probe_suite_sha256":sha256_bytes(dump_bytes(probe_suite,newline=True)),
-                "probes":[{"id":probe_id,"status":"passed"}],"status":"passed"},
+              "case_definitions_sha256":input_artifact.case_definitions_sha256,"input_sha256":input_artifact.sha256,
+              "isa_registry_sha256":isa_registry.sha256,"used_isa_contract_sha256":input_artifact.used_isa_contract.sha256,
+              "runner":invocation.runner,
+              "environment":environment,"preflight":_probe_report(architecture, "passed"),
               "results":{"file":results_path.name,"record_count":count,"byte_length":length,"sha256":digest}}
-    atomic_write(manifest_path,dump_bytes(manifest,newline=True))
-    try: validate_result_artifact(manifest_path,cases,isa_registry,input_artifact=input_artifact)
-    except Exception:
-        remove_completion_marker(manifest_path); raise
+    atomic_write(staging / manifest_path.name, dump_bytes(manifest, newline=True))
     trace={"schema_version":1,"artifact_type":"equilane.native-traceability","complete":True,
            "input_sha256":input_artifact.sha256,"result_sha256":digest,"library_sha256":evidence["binary_sha256"],
            "source_commit":evidence["git_commit"],"symbol_audit":evidence["symbol_audit"],
            "build_evidence":{"file":"native-build-evidence.json","sha256":sha256_bytes(evidence_bytes)},
            "preflight_observations":{"file":"preflight-observations.json",
-                "sha256":sha256_bytes((output/"preflight-observations.json").read_bytes())},
+                "sha256":sha256_bytes(observations)},
            "execution":{"mode":os.environ.get("EQUILANE_EXECUTION_MODE","native-local"),
                         "docker_image_id":os.environ.get("EQUILANE_IMAGE_ID"),
                         "host_architecture":os.environ.get("EQUILANE_HOST_ARCH"),"qemu_cpu":os.environ.get("QEMU_CPU"),
@@ -441,17 +608,17 @@ def run_native(*, input_artifact: InputArtifact, cases: CaseRegistry, isa_regist
            "cases":{i:{"symbol":evidence["symbols"].get(i),"build_units":unit_ids,
                        "contract_sha256":_contract_digest(cases.get(i),role),
                        "operation":cases.get(i).source_path.stem if cases.get(i).source_path else None,
-                       "input_ids_sha256":sha256_bytes(dump_bytes([r["input_id"] for r in records if r["case_id"]==i])),
-                       "inputs":sum(r["case_id"]==i for r in records)} for i in sorted(ids)}}
-    atomic_write(output/"native-traceability.json",dump_bytes(trace,newline=True))
-    from .native_traceability import validate_traceability
-    try:
-        validate_traceability(output,input_artifact=input_artifact,cases=cases,isa_registry=isa_registry,role=role)
-    except Exception:
-        remove_completion_marker(manifest_path)
-        remove_completion_marker(output/"native-traceability.json")
-        raise
-    return NativeRunResult(output,manifest_path,results_path,count,digest,manifest,tuple(results))
+                       **summaries[i]} for i in sorted(ids)}}
+    atomic_write(staging / "native-traceability.json", dump_bytes(trace, newline=True))
+    # Verify the entire unpublished snapshot first, with the completion
+    # marker moved into place last. A failed run cannot expose partial rows.
+    _, _, validated = _validated_trace(
+        staging, input_artifact=input_artifact, cases=cases, isa_registry=isa_registry, role=role,
+    )
+    for filename in ("native-build-evidence.json", "preflight-observations.json", results_path.name,
+                     "native-traceability.json", manifest_path.name):
+        os.replace(staging / filename, output / filename)
+    return NativeRunResult(output, manifest_path, results_path, count, digest, manifest, validated.ordered_records)
 
 
 if __name__=="__main__":

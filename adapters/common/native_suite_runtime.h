@@ -2,7 +2,7 @@
 #define EQUILANE_NATIVE_SUITE_RUNTIME_H
 
 #include "framework/case_abi.h"
-#include <fenv.h>
+#include "fp_environment.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,9 +25,7 @@ typedef struct {
     ns_token *tokens;
     int used, operands, immediates, buffer_object, buffer_count;
     ns_buffer buffers[NS_MAX_BUFFERS];
-    fenv_t saved_environment;
-    uint64_t saved_fp_control;
-    uint32_t saved_vector_control[4];
+    ns_fp_state saved_environment;
     int environment_active;
 } ns_context;
 

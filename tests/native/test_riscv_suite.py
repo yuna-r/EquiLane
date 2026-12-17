@@ -46,8 +46,9 @@ def declarations(compiler):
             parameters = [(p.get("name", "arg"), p["type"]["qualType"])
                           for p in node.get("inner", []) if p["kind"] == "ParmVarDecl"]
             functions.append((node["name"][len("riscv_"):], result, parameters))
-    if len(functions) != 254 or len({name for name, _, _ in functions}) != 254:
-        raise ValueError("the six official blocks must expose all 254 unique operations")
+    operations = {path.stem.replace("-", "_") for path in (ROOT / "10_official_suite/cases").glob("*.py")}
+    if not operations or len(functions) != len(operations) or {name for name, _, _ in functions} != operations:
+        raise ValueError("the six official blocks must expose all registered operations exactly once")
     return sorted(functions)
 
 
@@ -157,15 +158,15 @@ int riscv_smoke_main(void) {
     return "".join(lines)
 
 
-def rows(output):
+def rows(output, sample_count):
     parsed = {}
     for line in output.splitlines():
         name, bits = line.split()
         if name in parsed or not re.fullmatch(r"[0-9a-f]+", bits):
             raise ValueError("duplicate or malformed native output")
         parsed[name] = bits
-    if len(parsed) != 762:
-        raise ValueError(f"native executable emitted {len(parsed)} outputs, expected 762")
+    if len(parsed) != sample_count:
+        raise ValueError(f"native executable emitted {len(parsed)} outputs, expected {sample_count}")
     return parsed
 
 
@@ -177,7 +178,9 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-riscv64")
     args = parser.parse_args()
     output = args.output.resolve(); output.mkdir(parents=True, exist_ok=True)
-    generated = output / "calls.c"; generated.write_text(source(declarations(args.clang)))
+    functions = declarations(args.clang)
+    sample_count = len(functions) * 3
+    generated = output / "calls.c"; generated.write_text(source(functions))
     intel_objects, riscv_objects = [], []
     for block in BLOCKS:
         target = output / (block + "-intel.o"); intel_objects.append(str(target))
@@ -189,7 +192,7 @@ def main():
     run([args.reference_clang, "-arch", "x86_64", "-O2", "-msse2", "-ffp-model=strict", str(generated), *intel_objects, "-o", str(reference)])
     expected_output = run([str(reference)]).stdout
     (output / "intel-outputs.txt").write_text(expected_output)
-    expected = rows(expected_output)
+    expected = rows(expected_output, sample_count)
     guest = output / "riscv-suite.elf"
     run([args.clang, *RV_FLAGS, "-fno-builtin", "-fno-pie", "-static", "-nostdlib", "-fuse-ld=lld",
          "-Wl,-no-pie", "-Wl,--no-dynamic-linker", "-Wl,-T,"+str(ROOT / "tests/native/test_riscv_virt.ld"),
@@ -201,15 +204,15 @@ def main():
                                "-m", "128M", "-smp", "1", "-bios", "none", "-kernel", str(guest),
                                "-display", "none", "-serial", "stdio", "-monitor", "none"]).stdout
         (output / f"riscv-vlen{vlen}-outputs.txt").write_text(observed_output)
-        observed = rows(observed_output)
+        observed = rows(observed_output, sample_count)
         if set(expected) != set(observed):
             raise ValueError("native result identities differ")
         differences = [{"sample": name, "expected_intel": expected[name], "actual_riscv": observed[name]}
                        for name in sorted(expected) if expected[name] != observed[name]]
-        results[str(vlen)] = {"samples": 762, "matched": 762-len(differences), "mismatches": differences}
+        results[str(vlen)] = {"samples": sample_count, "matched": sample_count - len(differences), "mismatches": differences}
     sources = [generated, ROOT / "10_official_suite/riscv/rvv128.h",
                *[ROOT / f"10_official_suite/{role}/{block}.c" for role in ("intel", "riscv") for block in BLOCKS]]
-    report = {"artifact_type": "equilane.rvv-native-suite", "schema_version": 1, "operations": 254,
+    report = {"artifact_type": "equilane.rvv-native-suite", "schema_version": 1, "operations": len(functions),
               "status": "mismatch" if any(r["mismatches"] for r in results.values()) else "pass",
               "emulated_execution": True, "native_cross_host_evidence": False,
               "reference": "x86_64 Intel/SSE2 C executable under Rosetta on arm64 Darwin",
@@ -219,7 +222,7 @@ def main():
               "qemu": run([args.qemu,"--version"]).stdout.splitlines()[0], "vlen_results": results,
               "source_sha256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}}
     marker = output / "summary.json"; marker.write_text(json.dumps(report, indent=2)+"\n")
-    print(json.dumps({"operations":254,"summary":str(marker),"status":report["status"],
+    print(json.dumps({"operations":len(functions),"summary":str(marker),"status":report["status"],
                       "vlen":{v:{"samples":r["samples"],"matched":r["matched"],"mismatch":len(r["mismatches"])} for v,r in results.items()}}))
     return 1 if report["status"] == "mismatch" else 0
 

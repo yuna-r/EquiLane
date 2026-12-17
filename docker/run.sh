@@ -16,7 +16,11 @@ mkdir -p "$output"
 output=$(CDPATH= cd -- "$output" && pwd)
 prefix=${EQUILANE_IMAGE_PREFIX:-equilane/ubuntu26.04}
 jobs=${EQUILANE_JOBS:-2}
+default_count=8
+if [ "${EQUILANE_PROFILE:-smoke}" = adversarial ]; then default_count=512; fi
 case "$jobs" in ''|*[!0-9]*|0) echo "EQUILANE_JOBS must be a positive integer" >&2; exit 2 ;; esac
+intel_qemu=${EQUILANE_INTEL_QEMU:-1}
+case "$intel_qemu" in 0|1) ;; *) echo "EQUILANE_INTEL_QEMU must be 0 or 1" >&2; exit 2 ;; esac
 mkdir -p "$output/launcher-errors" "$output/images"
 status=0
 
@@ -52,7 +56,11 @@ invalidate() {
     fi
     case "$action" in
         all|verify)
-            rm -f "$output/vectors/test-vectors.manifest.json"
+            rm -f "$output/vectors/test-vectors.manifest.json" "$output/traceability.json" "$output/traceability-report.json"
+            if [ -d "$output/avx" ]; then
+                mkdir -p "$output/canonical/history"
+                mv "$output/avx" "$(mktemp -d "$output/canonical/history/run.XXXXXX")/avx"
+            fi
             for target in intel openpower arm riscv; do
                 case "$target" in openpower) stem=power ;; *) stem=$target ;; esac
                 rm -f "$output/native/$target/$stem-results.manifest.json" "$output/native/$target/native-traceability.json"
@@ -95,8 +103,11 @@ fi
 configure_role() {
     active_role=$1
     active_cpu=
+    explicit_qemu=0
     case "$active_role" in
-        intel) active_arch=amd64 ;;
+        intel)
+            active_arch=amd64
+            if [ "$host_arch" = arm64 ]; then explicit_qemu=$intel_qemu; fi ;;
         openpower) active_arch=ppc64le; active_cpu=power9 ;;
         arm) active_arch=arm64 ;;
         riscv) active_arch=riscv64; active_cpu=${EQUILANE_RISCV_CPU:-rva23s64,vlen=128} ;;
@@ -116,6 +127,7 @@ build_image() {
                 --build-arg "EQUILANE_GIT_COMMIT=$git_commit" --iidfile "$iidfile" --tag "$prefix:$active_role" "$root" || return $?
         else
             docker build --platform "linux/$active_arch" --build-arg "EQUILANE_GIT_COMMIT=$git_commit" \
+                --build-arg "EQUILANE_INTEL_QEMU=$explicit_qemu" \
                 --iidfile "$iidfile" --tag "$prefix:$active_role" "$root" || return $?
         fi
     else
@@ -130,17 +142,24 @@ run_target() {
     shift
     image_id=$(cat "$output/images/$active_role.id") || return $?
     case "$image_id" in sha256:*) ;; *) return 2 ;; esac
-    if [ -n "$active_cpu" ]; then
-        docker run --rm --platform "linux/$active_arch" --mount "type=bind,src=$output,dst=/results" \
-            -e "EQUILANE_EXECUTION_MODE=$active_mode" -e "EQUILANE_IMAGE_ID=$image_id" \
-            -e "EQUILANE_HOST_ARCH=$host_arch" -e "EQUILANE_DOCKER_PLATFORM=linux/$active_arch" \
-            -e "QEMU_CPU=$active_cpu" "$image_id" "$@"
+    if [ "$explicit_qemu" = 1 ] && [ "$1" = equilane ] && [ "$2" = run-native ]; then
+        # VirtualApple can omit SSE flags and change NaN sign bits. Keep the
+        # canonical probe and forked workers on the same explicit emulator.
+        shift
+        echo "Intel native ABI via /usr/local/bin/qemu-x86_64 (CPU=max)" >&2
+        set -- -e QEMU_CPU=max -e EQUILANE_QEMU_X86_64=1 "$image_id" \
+            /usr/local/bin/qemu-x86_64 /opt/venv/bin/python -m equilane "$@"
+    elif [ "$explicit_qemu" = 1 ] && [ "${3:-}" = verify-native ]; then
+        # verify-native starts fresh interpreters to load the encoded ABI.
+        set -- -e QEMU_CPU=max -e EQUILANE_QEMU_X86_64=1 "$image_id" "$@"
+    elif [ -n "$active_cpu" ]; then
+        set -- -e "QEMU_CPU=$active_cpu" "$image_id" "$@"
     else
-        docker run --rm --platform "linux/$active_arch" --mount "type=bind,src=$output,dst=/results" \
-            -e "EQUILANE_EXECUTION_MODE=$active_mode" -e "EQUILANE_IMAGE_ID=$image_id" \
-            -e "EQUILANE_HOST_ARCH=$host_arch" -e "EQUILANE_DOCKER_PLATFORM=linux/$active_arch" \
-            "$image_id" "$@"
+        set -- "$image_id" "$@"
     fi
+    docker run --rm --platform "linux/$active_arch" --mount "type=bind,src=$output,dst=/results" \
+        -e "EQUILANE_EXECUTION_MODE=$active_mode" -e "EQUILANE_IMAGE_ID=$image_id" \
+        -e "EQUILANE_HOST_ARCH=$host_arch" -e "EQUILANE_DOCKER_PLATFORM=linux/$active_arch" "$@"
 }
 
 capture() {
@@ -172,8 +191,6 @@ canonical_pipeline() {
     # The same canonical vectors are decoded by the actual C ABI on every CPU.
     ensure_comparator || return 2
     code=0
-    default_count=8
-    if [ "${EQUILANE_PROFILE:-smoke}" = adversarial ]; then default_count=512; fi
     run_target "$comparator_role" equilane generate-vectors --profile "${EQUILANE_PROFILE:-smoke}" \
         --count-per-case "${EQUILANE_COUNT_PER_CASE:-$default_count}" --output /results/vectors || code=$?
     if [ "$code" -ne 0 ]; then record_error canonical-vectors generate "$code"; return 2; fi
@@ -184,6 +201,12 @@ canonical_pipeline() {
         merge_status "$code"
         if [ "$code" -gt 1 ]; then record_error "canonical-$target" native "$code"; fi
     done
+    if [ -n "${EQUILANE_CI_URL:-}" ]; then
+        code=0
+        run_target "$comparator_role" python3 -m equilane.traceability --directory /results \
+            --ci-url "$EQUILANE_CI_URL" || code=$?
+        if [ "$code" -ne 0 ]; then record_error traceability trace "$code"; fi
+    fi
     for target in openpower arm riscv; do
         code=0
         run_target "$comparator_role" equilane compare-results --input /results/vectors \
@@ -205,6 +228,27 @@ canonical_pipeline() {
         merge_status "$code"
         if [ "$code" -gt 1 ]; then record_error canonical-compare-riscv-vlen256 compare "$code"; fi
     fi
+}
+
+avx_pipeline() {
+    # Separate ISA requirements keep the SSE2 corpus runnable without YMM state.
+    ensure_comparator || return 2
+    suite=/opt/equilane/10_official_suite/avx
+    run_target "$comparator_role" equilane generate-vectors --cases "$suite" \
+        --profile "${EQUILANE_PROFILE:-smoke}" --count-per-case "${EQUILANE_COUNT_PER_CASE:-$default_count}" \
+        --output /results/avx/vectors || { record_error avx-vectors generate "$?"; return 2; }
+    for target in intel openpower; do
+        code=0
+        run_target "$target" equilane run-native --cases "$suite" --input /results/avx/vectors \
+            --role "$target" --output "/results/avx/native/$target" --compiler clang --jobs "$jobs" || code=$?
+        if [ "$code" -gt 1 ]; then record_error "avx-$target" native "$code"; fi
+    done
+    code=0
+    run_target "$comparator_role" equilane compare-results --cases "$suite" --input /results/avx/vectors \
+        --intel /results/avx/native/intel --openpower /results/avx/native/openpower \
+        --output /results/avx/canonical/compare-openpower --showcase-report || code=$?
+    merge_status "$code"
+    if [ "$code" -gt 1 ]; then record_error avx-compare compare "$code"; fi
 }
 
 render_report() {
@@ -244,7 +288,11 @@ case "$action" in
                 --target riscv --output /results/riscv-vlen256 || code=$?
             if [ "$code" -ne 0 ]; then record_error riscv-vlen256-capture capture "$code"; fi
         fi
-        case "$action" in all|verify) canonical_pipeline || merge_status $? ;; esac
+        case "$action" in
+            all|verify)
+                canonical_pipeline || merge_status $?
+                avx_pipeline || merge_status $? ;;
+        esac
         if [ "$action" = verify ]; then
             code=0
             run_target "$host_role" python3 /opt/equilane/docker/native_suite.py quality --output /results/quality --jobs "$jobs" || code=$?

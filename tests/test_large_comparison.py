@@ -1,7 +1,6 @@
 """Bounded presentation must preserve every comparison verdict and exact input."""
 from __future__ import annotations
 
-from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -32,17 +31,21 @@ class LargeComparisonTests(unittest.TestCase):
         cls.root = Path(cls.temporary.name)
         cls.isa = load_isa_registry(ROOT / "contracts/isa-registry.json")
         cls.cases = load_case_definitions(ROOT / "10_official_suite/cases/add-f64x2.py", isa_registry=cls.isa)
+        cls.context = cls.mismatches(cls.root, 8, "smoke")
+
+    @classmethod
+    def mismatches(cls, root, count, profile):
         generated = generate_artifact(cases=cls.cases, isa_registry=cls.isa,
-                                      output=cls.root / "vectors", count_per_case=8)
+                                      output=root / "vectors", count_per_case=count, profile=profile)
         inputs = validate_input_artifact(generated.manifest_path, cls.cases, cls.isa)
         for role in ("intel", "openpower"):
             run_fixture(input_artifact=inputs, cases=cls.cases, isa_registry=cls.isa,
-                        role=role, output=cls.root / role)
-        manifest_path = cls.root / "openpower/power-results.manifest.json"
+                        role=role, output=root / role)
+        manifest_path = root / "openpower/power-results.manifest.json"
         manifest = read_canonical_json(manifest_path)
         records_path = manifest_path.parent / manifest["results"]["file"]
         records = list(iter_canonical_jsonl(records_path))
-        for index, record in enumerate(records):
+        for record in records:
             # Force a real observed finite value/status difference, independent
             # of a model's numerical output (NaN comparison policies included).
             record.pop("observed")
@@ -51,9 +54,9 @@ class LargeComparisonTests(unittest.TestCase):
         count, length, digest = write_jsonl(records_path, records)
         manifest["results"].update(record_count=count, byte_length=length, sha256=digest)
         manifest_path.write_bytes(dump_bytes(manifest, newline=True))
-        cls.context = ComparisonContext(cls.cases, cls.isa, inputs,
-            validate_result_artifact(cls.root / "intel", cls.cases, cls.isa, input_artifact=inputs),
-            validate_result_artifact(cls.root / "openpower", cls.cases, cls.isa, input_artifact=inputs))
+        return ComparisonContext(cls.cases, cls.isa, inputs,
+            validate_result_artifact(root / "intel", cls.cases, cls.isa, input_artifact=inputs),
+            validate_result_artifact(root / "openpower", cls.cases, cls.isa, input_artifact=inputs))
 
     def test_limits_preserve_all_verdicts_exact_records_and_authenticated_archive(self):
         for limit in (0, 1, 3, 20):
@@ -81,15 +84,18 @@ class LargeComparisonTests(unittest.TestCase):
                 for bundle in summary["failure_bundles"]:
                     self.assertIsNotNone(load_failure_bundle(output / bundle))
 
-    def test_adversarial_defaults_to_bounded_archive_without_rewriting_inputs(self):
-        inputs = replace(self.context.input_artifact,
-                         manifest={**self.context.input_artifact.manifest, "profile": "adversarial"})
+    def test_adversarial_defaults_to_all_bundles_and_complete_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
-            run = compare_artifacts(replace(self.context, input_artifact=inputs),
-                                    output=temporary, allow_development_fixtures=True)
+            root = Path(temporary)
+            run = compare_artifacts(self.mismatches(root, 129, "adversarial"),
+                                    output=root / "comparison", allow_development_fixtures=True)
             summary = read_canonical_json(run.files.summary_path)
-            self.assertEqual(summary["failure_bundle_limit"], 128)
-            self.assertEqual(summary["differences"]["record_count"], 8)
+            self.assertIsNone(summary["failure_bundle_limit"])
+            self.assertEqual((summary["failure_bundles_saved"], summary["failure_bundles_omitted"]), (129, 0))
+            self.assertEqual(summary["differences"]["record_count"], 129)
+            self.assertEqual(len(set(summary["failure_bundles"])), 129)
+            last = run.files.summary_path.parent / summary["failure_bundles"][128]
+            self.assertIsNotNone(load_failure_bundle(last))
 
     def test_invalid_limits_do_not_publish_a_summary(self):
         for limit in (-1, True, "1"):

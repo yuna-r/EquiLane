@@ -36,8 +36,6 @@ def collect_verification_metrics(
         raise ValueError("verification record_count must not be negative")
     if case_count == 0 and trials:
         raise ValueError("verification records require at least one case")
-    if case_count and trials % case_count:
-        raise ValueError("verification record_count must divide evenly across cases")
 
     matched = int(summary["matched_inputs"])
     mismatched = int(summary["mismatched_inputs"])
@@ -54,15 +52,26 @@ def collect_verification_metrics(
         if (len(target_trials) != target_count or len(set(target_trials)) != 1
             or sum(target_trials) != trials):
             raise ValueError("comparison targets require the same input stream")
-    if case_count and trials % (case_count * target_count):
-        raise ValueError("verification records must divide evenly across targets")
-    vectors_per_case = trials // (case_count * target_count) if case_count else 0
-    paired_vectors_per_case = vectors_per_case * target_count
     input_count = trials // target_count
+    counts = summary.get("case_input_counts")
+    if counts is None:
+        # Legacy summaries only identify a uniform distribution.
+        if case_count and input_count % case_count:
+            raise ValueError("verification record_count must divide evenly across cases")
+        vectors_per_case = input_count // case_count if case_count else 0
+    else:
+        if (not isinstance(counts, dict) or set(counts) != {case.id for case in ordered_cases}
+                or len(counts) != case_count
+                or any(type(n) is not int or n < 0 for n in counts.values())
+                or sum(counts.values()) != input_count):
+            raise ValueError("case_input_counts must cover the shared input stream exactly")
+        # A zero-argument constructor has one input, even for a large profile.
+        vectors_per_case = max(counts.values(), default=0)
 
-    lanes_per_sweep = 0
-    bits_per_sweep = 0
+    lane_verdicts = 0
+    bit_positions = 0
     for case in ordered_cases:
+        pairs = (counts[case.id] if counts is not None else vectors_per_case) * target_count
         return_shape = case.signature["return"]
         assert isinstance(return_shape, dict)
         if return_shape["type"] == "void":
@@ -81,8 +90,8 @@ def collect_verification_metrics(
                 raise ValueError(
                     "void-return verification metrics require memory writes"
                 )
-            lanes_per_sweep += len(write_ranges)
-            bits_per_sweep += sum(
+            lane_verdicts += pairs * len(write_ranges)
+            bit_positions += pairs * sum(
                 int(item["byte_length"]) * 8
                 for item in write_ranges
                 if isinstance(item, dict)
@@ -98,16 +107,16 @@ def collect_verification_metrics(
             raise ValueError(
                 f"unsupported return element for verification metrics: {element!r}"
             ) from error
-        lanes_per_sweep += lanes
-        bits_per_sweep += lanes * element_bits
+        lane_verdicts += pairs * lanes
+        bit_positions += pairs * lanes * element_bits
 
     match_rate = 100.0 if trials == 0 else matched * 100.0 / trials
     return VerificationMetrics(
         case_count=case_count,
         trials=trials,
         implementation_path_evaluations=input_count * (target_count + 1),
-        lane_verdicts=lanes_per_sweep * paired_vectors_per_case,
-        bit_positions=bits_per_sweep * paired_vectors_per_case,
+        lane_verdicts=lane_verdicts,
+        bit_positions=bit_positions,
         matched_inputs=matched,
         mismatched_inputs=mismatched,
         not_comparable_inputs=not_comparable,

@@ -223,6 +223,13 @@ if(BUILD_TESTING AND IOITF_BUILD_PORTABLE_ADAPTER)
   add_test(NAME native_abi_and_sse2_cases COMMAND ioitf_native_selftest)
 endif()
 
+if(BUILD_TESTING AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_executable(equilane_avx256_lanes tests/native/test_avx256.c)
+  target_include_directories(equilane_avx256_lanes PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(equilane_avx256_lanes PRIVATE -UNDEBUG)
+  add_test(NAME avx256_chunk_and_lane_order COMMAND equilane_avx256_lanes)
+endif()
+
 install(FILES
         include/framework/case_abi.h
         include/framework/example_cases.h

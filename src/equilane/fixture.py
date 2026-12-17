@@ -27,7 +27,7 @@ from .cases import CaseDefinition, CaseRegistry
 from .development import load_development_case
 from .errors import ValidationError
 from .isa import ISARegistry, project_used_isa
-from .records import validate_result_record
+from .records import FP_EXCEPTION_ORDER, validate_result_record
 from .targets import FP_CONTROL_KEYS, TARGETS
 
 if TYPE_CHECKING:
@@ -86,7 +86,13 @@ def _result_record(
     }
     if role in case.target_roles:
         result["status"] = "ok"
-        result["observed"] = load_development_case(case).execute(input_record)
+        observed = load_development_case(case).execute(input_record)
+        if (case.id.startswith(("sse2.", "avx."))
+                and case.environment["observe_fp_exceptions"] and "fp_exceptions" not in observed
+                and input_record["environment"]["rounding"] == "nearest_even"):
+            from .fixture_fp import model_flags
+            observed["fp_exceptions"] = model_flags(case, input_record, observed)
+        result["observed"] = observed
     else:
         result["status"] = "unsupported"
         result["error"] = {"code": "target_binding_unavailable", "stage": "capability"}
@@ -169,14 +175,14 @@ def _result_records(
     return results
 
 
-def _probe(architecture: str, roundings: list[str]) -> dict[str, JSONValue]:
+def _probe(architecture: str, roundings: list[str], observe_flags: bool = False) -> dict[str, JSONValue]:
     controls: dict[str, JSONValue] = {key: False for key in FP_CONTROL_KEYS[architecture]}
     suite: list[JSONValue] = [
         {
             "architecture": architecture,
             "expected": {
                 "boolean_controls": controls,
-                "fp_exception_flags": [],
+                "fp_exception_flags": list(FP_EXCEPTION_ORDER) if observe_flags else [],
                 "rounding_modes": roundings,
             },
             "id": "fixture-controls.v1",
@@ -321,7 +327,7 @@ def run_fixture(
         ),
         "input_sha256": input_vectors["sha256"],
         "isa_registry_sha256": isa_registry.sha256,
-        "preflight": _probe(architecture, roundings),
+        "preflight": _probe(architecture, roundings, any(c.environment["observe_fp_exceptions"] for c in selected)),
         "results": {
             "byte_length": byte_length,
             "file": results_path.name,

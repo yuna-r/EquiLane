@@ -1,0 +1,140 @@
+name: Native smoke
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  EQUILANE_GIT_COMMIT: ${{ github.sha }}
+  EQUILANE_CI_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  generate-vectors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Generate one immutable smoke corpus
+        run: |
+          docker build --build-arg EQUILANE_GIT_COMMIT --tag equilane:smoke .
+          mkdir -p results
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/results:/results" equilane:smoke \
+            equilane generate-vectors --profile smoke --count-per-case 32 --output /results/vectors
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smoke-vectors
+          path: results/vectors/
+          if-no-files-found: error
+
+  native:
+    name: run-${{ matrix.arch }}
+    needs: generate-vectors
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, platform: linux/amd64, role: intel, mode: docker-native, cpu: ''}
+          - {arch: ppc64le, platform: linux/ppc64le, role: openpower, mode: docker-emulated, cpu: power9}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: matrix.arch == 'ppc64le'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: ppc64le
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-vectors
+          path: results/vectors
+      - name: Build and execute the encoded ABI
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ROLE: ${{ matrix.role }}
+          EQUILANE_EXECUTION_MODE: ${{ matrix.mode }}
+          QEMU_CPU: ${{ matrix.cpu }}
+        run: |
+          docker build --platform "$PLATFORM" --build-arg QEMU_CPU --build-arg EQUILANE_GIT_COMMIT \
+            --iidfile image.id --tag equilane:smoke .
+          mkdir -p "results/native/$ROLE"
+          docker run --rm --platform "$PLATFORM" --user "$(id -u):$(id -g)" \
+            -e QEMU_CPU -e EQUILANE_EXECUTION_MODE -e EQUILANE_HOST_ARCH=amd64 -e "EQUILANE_IMAGE_ID=$(cat image.id)" \
+            -v "$PWD/results/vectors:/results/vectors:ro" -v "$PWD/results/native:/results/native" \
+            "$(cat image.id)" equilane run-native --role "$ROLE" --compiler clang --jobs 2 \
+            --input /results/vectors --output "/results/native/$ROLE"
+      - name: Check the result manifest or validate runner-attempt.json
+        if: always() && hashFiles('image.id') != ''
+        env:
+          QEMU_CPU: ${{ matrix.cpu }}
+        run: |
+          docker run --rm --platform "${{ matrix.platform }}" -e QEMU_CPU \
+            -v "$PWD/results:/results:ro" "$(cat image.id)" \
+            sh docker/check_native_output.sh /results 10_official_suite/cases "${{ matrix.role }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-${{ matrix.role }}
+          path: results/native/${{ matrix.role }}/
+          if-no-files-found: error
+
+  compare-results:
+    needs: [generate-vectors, native]
+    if: '!cancelled()'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-vectors
+          path: results/vectors
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-intel
+          path: results/native/intel
+      - uses: actions/download-artifact@v4
+        with:
+          name: smoke-openpower
+          path: results/native/openpower
+      - name: Build the comparator
+        id: comparator
+        run: docker build --build-arg EQUILANE_GIT_COMMIT --tag equilane:smoke .
+      - name: Compare the authenticated results
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/results:/results" equilane:smoke \
+            equilane compare-results --input /results/vectors --intel /results/native/intel \
+            --openpower /results/native/openpower --output /results/canonical/compare-openpower --showcase-report
+      - name: Bind both builds to the CI run, including mismatches
+        if: "!cancelled() && steps.comparator.outcome == 'success'"
+        run: |
+          status=0
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/results:/results" equilane:smoke \
+            python3 -m equilane.traceability --directory /results --ci-url "$EQUILANE_CI_URL" || status=$?
+          sha256sum results/traceability.json >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Record a runner, validation or oracle failure if comparison could not finish
+        if: always() && hashFiles('results/canonical/compare-openpower/junit.xml') == ''
+        run: |
+          mkdir -p results/canonical/compare-openpower
+          echo '<testsuite name="EquiLane" tests="1" errors="1" failures="0"><testcase name="smoke"><error message="No completed comparison. Inspect the CI logs and native artifacts."/></testcase></testsuite>' > results/canonical/compare-openpower/junit.xml
+          exit 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-comparison
+          path: |
+            results/canonical/compare-openpower/
+            results/traceability.json
+            results/traceability-report.json
+          if-no-files-found: error

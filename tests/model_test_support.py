@@ -65,6 +65,8 @@ class VerifiedModelMixin:
         record["input_id"] = derive_input_id(record)
         if extended:
             data = copy.deepcopy(case.data)
+            # The captured rounding extension has a value-only oracle.
+            data["environment"]["observe_fp_exceptions"] = False
             data["environment"]["fp_rounding_modes"] = sorted({"nearest_even", rounding})
             data["regressions"] = {"boundary-oracle.v1": {
                 "input_id": record["input_id"],

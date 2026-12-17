@@ -9,11 +9,13 @@ projections that give the records their meaning before returning an artifact.
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
 from typing import Any
 
+from ._snapshot import IndexedRecords
 from .canonical import (
     JSONValue,
     MAX_SAFE_INTEGER,
@@ -66,7 +68,7 @@ class InputArtifact:
     manifest_path: Path
     vectors_path: Path
     manifest: dict[str, JSONValue]
-    records: tuple[dict[str, JSONValue], ...]
+    records: Sequence[dict[str, JSONValue]]
     record_count: int
     sha256: str
     case_ids: tuple[str, ...]
@@ -82,8 +84,8 @@ class ResultArtifact:
     manifest_path: Path
     results_path: Path
     manifest: dict[str, JSONValue]
-    records: dict[str, dict[str, JSONValue]]
-    ordered_records: tuple[dict[str, JSONValue], ...]
+    records: Mapping[str, dict[str, JSONValue]]
+    ordered_records: Sequence[dict[str, JSONValue]]
     role: str
     development_fixture: bool
     record_count: int
@@ -137,8 +139,16 @@ def _resolve_input_manifest(path: str | Path) -> Path:
     return candidate
 
 
-def _resolve_result_manifest(path: str | Path) -> Path:
+def _resolve_result_manifest(path: str | Path, inputs: InputArtifact) -> Path:
     candidate = Path(path)
+    directory = candidate if candidate.is_dir() else candidate.parent
+    attempt_file = directory / "runner-attempt.json"
+    if attempt_file.exists():
+        diagnostic = validate_runner_attempt(attempt_file, input_artifact=inputs)
+        raise ValidationError(
+            f"{attempt_file}: runner failed during {diagnostic['failure_stage']} "
+            f"({diagnostic['diagnostic']['code']})"
+        )
     if candidate.is_dir():
         matches = [
             candidate / manifest_name
@@ -162,7 +172,7 @@ def _validate_file_metadata(
     location: str,
     expected_file: str,
     data_path: Path,
-    data: bytes,
+    data: bytes | IndexedRecords,
 ) -> tuple[int, str]:
     metadata = require_object(value, location)
     require_exact_keys(
@@ -182,11 +192,12 @@ def _validate_file_metadata(
         maximum=MAX_SAFE_INTEGER,
     )
     expected_sha = require_sha256(metadata["sha256"], f"{location}.sha256")
-    if byte_length != len(data):
+    length = data.byte_length if isinstance(data, IndexedRecords) else len(data)
+    if byte_length != length:
         raise ValidationError(
-            f"{data_path}: byte length mismatch ({len(data)} != {byte_length})"
+            f"{data_path}: byte length mismatch ({length} != {byte_length})"
         )
-    actual_sha = sha256_bytes(data)
+    actual_sha = data.sha256 if isinstance(data, IndexedRecords) else sha256_bytes(data)
     if actual_sha != expected_sha:
         raise ValidationError(f"{data_path}: SHA-256 mismatch")
     return record_count, expected_sha
@@ -230,11 +241,14 @@ def validate_input_artifact(
     manifest_path: str | Path,
     cases: str | Path | CaseRegistry,
     isa_registry: str | Path | ISARegistry,
+    *,
+    stream: bool = False,
 ) -> InputArtifact:
     """Validate a completed input artifact against local case and ISA data.
 
     The full ISA-registry hash is provenance and may differ because of unused
     tokens.  The used projection and referenced case projection are hard gates.
+    With stream=True the authenticated snapshot and ID index live on disk.
     """
 
     registry, isa = _resolve_registries(cases, isa_registry)
@@ -244,7 +258,7 @@ def validate_input_artifact(
     _validate_input_manifest_shape(manifest, location)
 
     vectors_path = resolved_manifest.parent / "test-vectors.jsonl"
-    data = _read_bytes(vectors_path, "input data")
+    data = IndexedRecords.read(vectors_path) if stream else _read_bytes(vectors_path, "input data")
     expected_count, vectors_sha = _validate_file_metadata(
         manifest["test_vectors"],
         location=f"{location}.test_vectors",
@@ -253,12 +267,10 @@ def validate_input_artifact(
         data=data,
     )
 
-    records: list[dict[str, JSONValue]] = []
+    records = data if stream else tuple(iter_canonical_jsonl_bytes(data, source=str(vectors_path)))
     seen_ids: set[str] = set()
     referenced_cases: set[str] = set()
-    for sequence, record in enumerate(
-        iter_canonical_jsonl_bytes(data, source=str(vectors_path)), 1
-    ):
+    for sequence, record in enumerate(records, 1):
         case_id = require_string(
             record.get("case_id"), f"{vectors_path}:{sequence}.case_id"
         )
@@ -269,9 +281,9 @@ def validate_input_artifact(
             raise ValidationError(
                 f"{vectors_path}:{sequence}: duplicate input_id {input_id}"
             )
-        seen_ids.add(input_id)
+        if not stream:  # IndexedRecords already enforces uniqueness on disk.
+            seen_ids.add(input_id)
         referenced_cases.add(case_id)
-        records.append(record)
     if len(records) != expected_count:
         raise ValidationError(
             f"{vectors_path}: record count mismatch ({len(records)} != {expected_count})"
@@ -294,7 +306,7 @@ def validate_input_artifact(
         manifest_path=resolved_manifest,
         vectors_path=vectors_path,
         manifest=manifest,
-        records=tuple(records),
+        records=records,
         record_count=expected_count,
         sha256=vectors_sha,
         case_ids=tuple(sorted(referenced_cases, key=utf16_sort_key)),
@@ -316,7 +328,7 @@ def _require_string_array(
 
 
 def _validate_preflight(
-    value: JSONValue, *, architecture: str, location: str
+    value: JSONValue, *, architecture: str, location: str, failure_probe_id: str | None = None,
 ) -> _PreflightCoverage:
     preflight = require_object(value, location)
     require_exact_keys(
@@ -427,24 +439,83 @@ def _validate_preflight(
     if not isinstance(probes, list):
         raise ValidationError(f"{location}.probes: expected an array")
     observed_ids: list[str] = []
+    failed: list[str] = []
     for index, raw_result in enumerate(probes):
         probe_location = f"{location}.probes[{index}]"
         result = require_object(raw_result, probe_location)
         require_exact_keys(result, {"id", "status"}, location=probe_location)
         observed_ids.append(require_string(result["id"], f"{probe_location}.id"))
-        if result["status"] != "passed":
-            raise ValidationError(
-                f"{probe_location}.status: normal result manifest requires passed"
-            )
+        if result["status"] == "failed" and failure_probe_id is not None:
+            failed.append(observed_ids[-1])
+        elif result["status"] != "passed":
+            raise ValidationError(f"{probe_location}.status: invalid probe outcome")
     if observed_ids != suite_ids:
         raise ValidationError(f"{location}.probes: must cover the complete suite in order")
-    if preflight["status"] != "passed":
+    if failure_probe_id is not None:
+        if preflight["status"] != "failed" or not failed or failed[0] != failure_probe_id:
+            raise ValidationError(f"{location}: failure_probe_id must identify the first failed probe")
+    elif preflight["status"] != "passed":
         raise ValidationError(f"{location}.status: normal result manifest requires passed")
     return _PreflightCoverage(
         boolean_controls=all_boolean,
         fp_exception_flags=frozenset(all_flags),
         rounding_modes=frozenset(all_modes),
     )
+
+
+def validate_runner_attempt(
+    path: str | Path, *, role: str | None = None, input_artifact: InputArtifact | None = None,
+) -> dict[str, JSONValue]:
+    """Verify a failed invocation. This diagnostic can never be used as a result."""
+    path = Path(path)
+    if path.is_dir():
+        path = path / "runner-attempt.json"
+    if path.name != "runner-attempt.json":
+        raise ValidationError("runner attempt must be named runner-attempt.json")
+    attempt = read_canonical_json(path)
+    stage = attempt.get("failure_stage")
+    keys = {"artifact_type", "complete", "diagnostic", "failure_stage", "outcome", "runner", "schema_version"}
+    if stage == "input_validation":
+        if "candidate_input_sha256" in attempt:
+            keys.add("candidate_input_sha256")
+            require_sha256(attempt["candidate_input_sha256"], "attempt.candidate_input_sha256")
+    elif stage in ("preflight", "execution", "finalization"):
+        keys.update(("input_sha256", "case_definitions_sha256", "used_isa_contract_sha256", "preflight"))
+        if stage == "preflight":
+            keys.add("failure_probe_id")
+    else:
+        raise ValidationError("attempt.failure_stage: invalid stage")
+    require_exact_keys(attempt, keys, location="attempt")
+    if (attempt["artifact_type"] != "ioitf.runner-attempt" or attempt["complete"] is not True
+            or attempt["outcome"] != "infrastructure_error"
+            or require_int(attempt["schema_version"], "attempt.schema_version") != 1):
+        raise ValidationError("invalid runner attempt identity or outcome")
+    runner = require_object(attempt["runner"], "attempt.runner")
+    require_exact_keys(runner, {"abi_version", "role", "build_id"}, location="attempt.runner")
+    require_string(runner["build_id"], "attempt.runner.build_id")
+    target = require_string(runner["role"], "attempt.runner.role")
+    if (target not in TARGETS or (role is not None and target != role)
+            or require_int(runner["abi_version"], "attempt.runner.abi_version") != ABI_VERSION):
+        raise ValidationError("attempt.runner: invalid role or ABI")
+    if any((path.parent / spec.manifest_file).exists() for spec in TARGETS.values()):
+        raise ValidationError("runner attempt and normal result manifest cannot coexist")
+    diagnostic = require_object(attempt["diagnostic"], "attempt.diagnostic")
+    require_exact_keys(diagnostic, {"code"}, location="attempt.diagnostic")
+    if not _STABLE_ID.fullmatch(require_string(diagnostic["code"], "attempt.diagnostic.code")):
+        raise ValidationError("attempt.diagnostic.code: invalid stable identifier")
+    if stage != "input_validation":
+        for key in ("input_sha256", "case_definitions_sha256", "used_isa_contract_sha256"):
+            require_sha256(attempt[key], f"attempt.{key}")
+        if input_artifact is not None and (
+            attempt["input_sha256"] != input_artifact.sha256
+            or attempt["case_definitions_sha256"] != input_artifact.case_definitions_sha256
+            or attempt["used_isa_contract_sha256"] != input_artifact.used_isa_contract.sha256
+        ):
+            raise ValidationError("attempt input or contract hash mismatch")
+        failure_id = require_string(attempt["failure_probe_id"], "attempt.failure_probe_id") if stage == "preflight" else None
+        _validate_preflight(attempt["preflight"], architecture=TARGETS[target].architecture,
+                            location="attempt.preflight", failure_probe_id=failure_id)
+    return attempt
 
 
 def _validate_compile_unit(
@@ -701,26 +772,16 @@ def _validate_preflight_coverage(
     *,
     role: str,
     registry: CaseRegistry,
-    inputs_by_id: dict[str, dict[str, JSONValue]],
-    results: dict[str, dict[str, JSONValue]],
-) -> set[str]:
-    active_ids = {
-        input_id
-        for input_id, result in results.items()
-        if result["status"] != "unsupported"
-    }
-    active_modes = {
-        str(require_object(inputs_by_id[input_id]["environment"], "input.environment")["rounding"])
-        for input_id in active_ids
-    }
+    active_cases: set[str],
+    active_modes: set[str],
+) -> None:
     if not active_modes.issubset(coverage.rounding_modes):
         missing = sorted(active_modes - set(coverage.rounding_modes), key=utf16_sort_key)
         raise ValidationError(
             "result manifest.preflight: missing rounding probes for " + ", ".join(missing)
         )
     floating = any(
-        _case_uses_floating(registry.get(str(inputs_by_id[input_id]["case_id"])))
-        for input_id in active_ids
+        _case_uses_floating(registry.get(case_id)) for case_id in active_cases
     )
     if floating:
         required_controls = FP_CONTROL_KEYS[TARGETS[role].architecture]
@@ -735,14 +796,13 @@ def _validate_preflight_coverage(
                 "result manifest.preflight: floating-point non-IEEE/trap controls must be false"
             )
     observe_exceptions = any(
-        bool(registry.get(str(inputs_by_id[input_id]["case_id"])).environment["observe_fp_exceptions"])
-        for input_id in active_ids
+        bool(registry.get(case_id).environment["observe_fp_exceptions"])
+        for case_id in active_cases
     )
     if observe_exceptions and set(FP_EXCEPTION_ORDER) - set(coverage.fp_exception_flags):
         raise ValidationError(
             "result manifest.preflight: exception-observing cases require all five flag probes"
         )
-    return active_modes
 
 
 def _validate_result_manifest_shape(
@@ -795,6 +855,8 @@ def _revalidate_input_snapshot(
     artifact: InputArtifact,
     registry: CaseRegistry,
     isa: ISARegistry,
+    *,
+    stream: bool = False,
 ) -> InputArtifact:
     """Revalidate an InputArtifact without consulting its filesystem paths.
 
@@ -806,10 +868,15 @@ def _revalidate_input_snapshot(
     """
 
     manifest = copy.deepcopy(artifact.manifest)
-    records = [copy.deepcopy(record) for record in artifact.records]
     location = "input artifact snapshot"
     _validate_input_manifest_shape(manifest, location)
-    data = b"".join(dump_bytes(record, newline=True) for record in records)
+    if isinstance(artifact.records, IndexedRecords):
+        records = data = artifact.records
+    elif stream:
+        records = data = IndexedRecords.capture(artifact.records)
+    else:
+        records = tuple(copy.deepcopy(record) for record in artifact.records)
+        data = b"".join(dump_bytes(record, newline=True) for record in records)
     expected_count, vectors_sha = _validate_file_metadata(
         manifest["test_vectors"],
         location=f"{location}.test_vectors",
@@ -829,7 +896,8 @@ def _revalidate_input_snapshot(
         input_id = str(record["input_id"])
         if input_id in seen_ids:
             raise ValidationError(f"snapshot:{sequence}: duplicate input_id {input_id}")
-        seen_ids.add(input_id)
+        if not isinstance(records, IndexedRecords):
+            seen_ids.add(input_id)
         referenced_cases.add(case_id)
     if len(records) != expected_count:
         raise ValidationError("input artifact snapshot record count mismatch")
@@ -856,7 +924,7 @@ def _revalidate_input_snapshot(
         manifest_path=artifact.manifest_path,
         vectors_path=artifact.vectors_path,
         manifest=manifest,
-        records=tuple(records),
+        records=records,
         record_count=expected_count,
         sha256=vectors_sha,
         case_ids=expected_case_ids,
@@ -881,7 +949,7 @@ def validate_result_artifact(
     else:
         inputs = validate_input_artifact(input_artifact, registry, isa)
 
-    resolved_manifest = _resolve_result_manifest(manifest_path)
+    resolved_manifest = _resolve_result_manifest(manifest_path, inputs)
     manifest = read_canonical_json(resolved_manifest)
     location = str(resolved_manifest)
     role, development_fixture = _validate_result_manifest_shape(
@@ -918,7 +986,8 @@ def validate_result_artifact(
     )
 
     results_path = resolved_manifest.parent / result_name
-    data = _read_bytes(results_path, "result data")
+    stream = isinstance(inputs.records, IndexedRecords)
+    data = IndexedRecords.read(results_path) if stream else _read_bytes(results_path, "result data")
     expected_count, results_sha = _validate_file_metadata(
         manifest["results"],
         location=f"{location}.results",
@@ -931,16 +1000,19 @@ def validate_result_artifact(
             f"{location}.results.record_count: does not match input artifact"
         )
 
-    inputs_by_id = {str(record["input_id"]): record for record in inputs.records}
-    records: dict[str, dict[str, JSONValue]] = {}
-    ordered_records: list[dict[str, JSONValue]] = []
-    for line_number, record in enumerate(
-        iter_canonical_jsonl_bytes(data, source=str(results_path)), 1
-    ):
+    inputs_by_id = inputs.records.by_id if stream else {
+        str(record["input_id"]): record for record in inputs.records
+    }
+    ordered_records = data if stream else tuple(iter_canonical_jsonl_bytes(data, source=str(results_path)))
+    records = ordered_records.by_id if stream else {}
+    active_cases: set[str] = set()
+    active_modes: set[str] = set()
+    input_modes: set[str] = set()
+    for line_number, record in enumerate(ordered_records, 1):
         input_id = require_sha256(
             record.get("input_id"), f"{results_path}:{line_number}.input_id"
         )
-        if input_id in records:
+        if not stream and input_id in records:
             raise ValidationError(
                 f"{results_path}:{line_number}: duplicate input_id {input_id}"
             )
@@ -968,30 +1040,26 @@ def validate_result_artifact(
                     f"{results_path}:{line_number}: ok result lacks required ISA metadata: "
                     + ", ".join(sorted(missing_isa, key=utf16_sort_key))
                 )
-        records[input_id] = record
-        ordered_records.append(record)
+        if not stream:
+            records[input_id] = record
+        mode = str(require_object(input_record["environment"], "input.environment")["rounding"])
+        input_modes.add(mode)
+        if record["status"] != "unsupported":
+            active_cases.add(case_id)
+            active_modes.add(mode)
     if len(records) != expected_count:
         raise ValidationError(
             f"{results_path}: record count mismatch ({len(records)} != {expected_count})"
         )
-    missing_ids = set(inputs_by_id) - set(records)
-    if missing_ids:
-        raise ValidationError(
-            f"{results_path}: missing input IDs: "
-            + ", ".join(sorted(missing_ids, key=utf16_sort_key)[:5])
-        )
-
+    # IDs are unique, every ID resolved to an input and both counts match.
+    # This proves coverage without constructing a second set of all IDs.
     _validate_preflight_coverage(
         preflight,
         role=role,
         registry=registry,
-        inputs_by_id=inputs_by_id,
-        results=records,
+        active_cases=active_cases,
+        active_modes=active_modes,
     )
-    input_modes = {
-        str(require_object(record["environment"], "input.environment")["rounding"])
-        for record in inputs.records
-    }
     if manifest_modes != input_modes:
         raise ValidationError(
             f"{location}.environment.fp_rounding_modes: does not match result inputs"
@@ -1001,7 +1069,7 @@ def validate_result_artifact(
         results_path=results_path,
         manifest=manifest,
         records=records,
-        ordered_records=tuple(ordered_records),
+        ordered_records=ordered_records,
         role=role,
         development_fixture=development_fixture,
         record_count=expected_count,
@@ -1018,4 +1086,5 @@ __all__ = [
     "ResultArtifact",
     "validate_input_artifact",
     "validate_result_artifact",
+    "validate_runner_attempt",
 ]

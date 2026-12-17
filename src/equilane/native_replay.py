@@ -12,10 +12,30 @@ from pathlib import Path
 from typing import Any
 
 from .artifacts import validate_result_artifact
-from .cases import CaseRegistry
+from .cases import CaseRegistry, load_case_definitions
 from .errors import RunnerError, ValidationError
+from .isa import ISARegistry, load_isa_registry, validate_used_isa_contract
+from .project import load_project
 from .replay import FailureBundle, load_failure_bundle
 from .targets import TARGETS
+
+
+def validate_local_isa(bundle: FailureBundle, registry: ISARegistry) -> None:
+    """Compare the authenticated transitive projection before loading any code."""
+    used = validate_used_isa_contract(
+        bundle.used_isa_contract.data, registry=registry, cases=bundle.cases,
+        source="replay used ISA contract",
+    )
+    if used.sha256 != bundle.used_isa_contract.sha256:
+        raise ValidationError("replay local used ISA hash differs from the failure bundle")
+
+
+def project_replay_cases(bundle: FailureBundle, suite: Path, registry: ISARegistry) -> CaseRegistry:
+    """Select a local project pack without deriving paths from bundle strings."""
+    if (suite.parts[-2:] == ("10_official_suite", "cases")
+            and bundle.cases.ids[0].startswith(("avx.", "avx2."))):
+        suite = suite.with_name("avx")
+    return load_case_definitions(suite, isa_registry=registry)
 
 
 def local_replay_cases(bundle: FailureBundle, local_cases: CaseRegistry) -> CaseRegistry:
@@ -50,7 +70,8 @@ def replay_native(
     failure: str | Path,
     role: str,
     output: str | Path,
-    local_cases: CaseRegistry,
+    local_cases: CaseRegistry | Path,
+    local_isa: ISARegistry | None = None,
     library: str | Path | None = None,
     compiler: str = "clang",
     timeout: float = 5.0,
@@ -70,11 +91,16 @@ def replay_native(
         raise ValidationError(
             "replay output already contains a result manifest; use a fresh directory"
         )
+    if local_isa is None:
+        local_isa = load_isa_registry(load_project().isa_registry)
+    validate_local_isa(bundle, local_isa)
+    if isinstance(local_cases, Path):
+        local_cases = project_replay_cases(bundle, local_cases, local_isa)
     cases = local_replay_cases(bundle, local_cases)
     result = _execute_native(
         input_artifact=bundle.input_artifact,
         cases=cases,
-        isa_registry=bundle.isa_registry,
+        isa_registry=local_isa,
         role=role,
         output=destination,
         library=None if library is None else Path(library),
@@ -85,7 +111,7 @@ def replay_native(
     validated = validate_result_artifact(
         result.manifest_path,
         bundle.cases,
-        bundle.isa_registry,
+        local_isa,
         input_artifact=bundle.input_artifact,
     )
     if validated.development_fixture:
@@ -95,4 +121,4 @@ def replay_native(
     return result
 
 
-__all__ = ["local_replay_cases", "replay_native"]
+__all__ = ["local_replay_cases", "replay_native", "validate_local_isa", "project_replay_cases"]

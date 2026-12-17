@@ -354,7 +354,9 @@ def load_capture(directory):
     inputs = json.loads(inputs_raw)
     current_declarations = declarations()
     expected = corpus(current_declarations)
-    if inputs != expected or type(manifest.get("operations")) is not int or manifest.get("operations") != len(current_declarations) or type(manifest.get("samples")) is not int or manifest.get("samples") != len(expected):
+    if (inputs != expected or type(manifest.get("operations")) is not int
+            or manifest["operations"] != len(current_declarations)
+            or type(manifest.get("samples")) is not int or manifest["samples"] != len(expected["samples"])):
         raise ValueError(f"native capture does not contain the complete current corpus: {directory}")
     lines = []
     for raw in outputs_raw.splitlines():
@@ -407,14 +409,17 @@ def verify_native(args):
     log = output / "build.log"
     log.write_text("")
     build = output / "build"
+    python = [sys.executable]
+    if args.target == "intel" and os.environ.get("EQUILANE_QEMU_X86_64") == "1":
+        python.insert(0, "/usr/local/bin/qemu-x86_64")
     commands = [
         ["cmake", "-S", str(ROOT), "-B", str(build), "-G", "Ninja",
          "-DCMAKE_C_COMPILER=clang", "-DBUILD_TESTING=ON", "-DCMAKE_BUILD_TYPE=Release"],
         ["cmake", "--build", str(build), "--parallel", str(args.jobs)],
         ["ctest", "--test-dir", str(build), "--output-on-failure", "--output-junit", str(output / "ctest.xml")],
-        [sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        [*python, "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
          "-p", "test_native_codegen.py", "-v"],
-        [sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
+        [*python, "-m", "unittest", "discover", "-s", str(ROOT / "tests"),
          "-p", "test_native_adversarial.py", "-v"],
     ]
     report = {"artifact_type": "equilane.docker-native-tests", "schema_version": 1,
@@ -471,11 +476,12 @@ def _read_object(path):
     return value
 
 
-def authenticate_canonical_comparison(directory, target, cache):
+def authenticate_canonical_comparison(directory, target, cache, *, suite=None):
     """Authenticate native artifacts and recompute summary counts without C execution."""
     from equilane.artifacts import validate_input_artifact, validate_result_artifact
     from equilane.cases import load_case_definitions
     from equilane.compare import compare_result_record_set
+    from equilane.comparison import ComparisonContext, ExceptionCounts, check_reference_oracle
     from equilane.errors import EquiLaneError
     from equilane.isa import load_isa_registry
     from equilane.native_traceability import validate_traceability
@@ -485,8 +491,8 @@ def authenticate_canonical_comparison(directory, target, cache):
         if "context" not in cache:
             project = load_project(ROOT / "equilane.toml")
             isa = load_isa_registry(project.isa_registry)
-            cases = load_case_definitions(project.suite, isa_registry=isa)
-            inputs = validate_input_artifact(directory / "vectors", cases, isa)
+            cases = load_case_definitions(suite or project.suite, isa_registry=isa)
+            inputs = validate_input_artifact(directory / "vectors", cases, isa, stream=True)
             cache["context"] = (cases, isa, inputs)
         cases, isa, inputs = cache["context"]
         for role_directory, role in (("intel", "intel"), (target, "riscv" if target == "riscv-vlen256" else target)):
@@ -496,12 +502,20 @@ def authenticate_canonical_comparison(directory, target, cache):
                 cache[role_directory] = validate_result_artifact(output, cases, isa, input_artifact=inputs)
                 if cache[role_directory].development_fixture or cache[role_directory].role != role:
                     raise ValueError("canonical artifact is not the requested native execution")
+        if "reference_checked" not in cache:
+            check_reference_oracle(ComparisonContext(cases, isa, inputs, cache["intel"], cache[target]))
+            cache["reference_checked"] = True
         comparisons = compare_result_record_set(
             cases=cases, input_records=inputs.records,
             intel_records=cache["intel"].records, openpower_records=cache[target].records,
             target_role="riscv" if target == "riscv-vlen256" else target,
         )
+        flags = ExceptionCounts()
+        for record, comparison in zip(inputs.records, comparisons, strict=True):
+            key = record["input_id"]
+            flags.observe(cache["intel"].records[key], cache[target].records[key], comparison)
         return {
+            **flags.summary_fields(),
             "record_count": len(inputs.records),
             "matched_inputs": sum(result.outcome == "match" for result in comparisons),
             "mismatched_inputs": sum(result.outcome == "mismatch" for result in comparisons),
@@ -510,6 +524,13 @@ def authenticate_canonical_comparison(directory, target, cache):
         }
     except EquiLaneError as exc:
         raise ValueError(f"canonical native evidence authentication failed: {exc}") from exc
+
+
+def _same_counts(summary, counts):
+    # Keep bool distinct from int even for nested per-flag counters.
+    keys = counts.keys() | {"fp_exceptions"}
+    actual = {k: summary[k] for k in keys if k in summary}
+    return json.dumps(actual, sort_keys=True) == json.dumps(counts, sort_keys=True)
 
 
 def report_pipeline(args):
@@ -545,7 +566,7 @@ def report_pipeline(args):
                 if any(type(value) is not int or value < 0 for value in counts) or counts[0] == 0 or sum(counts[1:]) != counts[0]:
                     raise ValueError("invalid canonical comparison counts")
                 authenticated = authenticate_canonical_comparison(directory, target, canonical_cache)
-                if any(type(comparison.get(key)) is not int or comparison[key] != value for key, value in authenticated.items()):
+                if not _same_counts(comparison, authenticated):
                     raise ValueError("canonical summary counts differ from authenticated native results")
                 outcome = "not_comparable" if counts[3] else "mismatch" if counts[2] else "pass"
                 if comparison.get("outcome") != outcome:
@@ -554,6 +575,21 @@ def report_pipeline(args):
                 code = max(code, 2 if counts[3] else 1 if counts[2] else 0)
             except (ValueError, OSError, KeyError, TypeError, AttributeError, ImportError) as exc:
                 report["canonical_comparisons"].append({"target": target, "status": "error", "error": str(exc)})
+                code = 2
+        if (directory / "avx").is_dir():
+            try:
+                avx = directory / "avx"
+                summary = _read_object(avx / "canonical/compare-openpower/summary.json")
+                counts = authenticate_canonical_comparison(
+                    avx, "openpower", {}, suite=ROOT / "10_official_suite/avx",
+                )
+                if (summary.get("artifact_type") != "ioitf.comparison-summary"
+                        or not _same_counts(summary, counts)):
+                    raise ValueError("AVX comparison counts differ from authenticated native results")
+                report["avx_comparison"] = counts
+                code = max(code, 2 if counts["not_comparable_inputs"] else 1 if counts["mismatched_inputs"] else 0)
+            except (ValueError, OSError, KeyError, TypeError, AttributeError, ImportError) as exc:
+                report["avx_comparison"] = {"status": "error", "error": str(exc)}
                 code = 2
     if getattr(args, "vlen256", False):
         try:
@@ -621,12 +657,49 @@ def report_pipeline(args):
         parts.append('</table></details>')
     if args.canonical:
         parts.append('<h2>Encoded C ABI comparisons</h2>')
+        flagged = [row for row in report["canonical_comparisons"] if "fp_exceptions" in row]
+        if flagged:
+            from equilane.records import FP_EXCEPTION_ORDER
+
+            parts.append('<h3>Floating-point exceptions</h3>'
+                         '<p>Each cell counts inputs with a missing or extra flag relative to Intel. '
+                         'One input can differ in several flags. The last column counts inputs '
+                         'where all other observations matched.</p>'
+                         '<div style="overflow-x:auto"><table><thead><tr><th scope="col">Target</th>'
+                         '<th scope="col">Compared</th>')
+            for flag in FP_EXCEPTION_ORDER:
+                parts.append(f'<th scope="col">{escape(flag)}<br><small>Missing / extra</small></th>')
+            parts.append('<th scope="col">Any flag difference</th><th scope="col">Flags only</th></tr></thead><tbody>')
+            for comparison in flagged:
+                fp = comparison["fp_exceptions"]
+                parts.append(f'<tr><th scope="row">{escape(comparison["target"])}</th><td>{fp["compared_inputs"]}</td>')
+                for flag in FP_EXCEPTION_ORDER:
+                    parts.append(f'<td>{fp["missing"][flag]} / {fp["extra"][flag]}</td>')
+                parts.append(f'<td>{fp["mismatched_inputs"]}</td><td>{fp["flags_only_inputs"]}</td></tr>')
+            parts.append('</tbody></table></div>')
         for comparison in report["canonical_comparisons"]:
             target = comparison["target"]
             if comparison.get("status") == "error":
-                parts.append(f'<p class="error">{escape(target)}: {escape(comparison["error"])}</p>')
+                parts.append(f'<p class="error">{escape(target)} {escape(comparison["error"])}</p>')
             else:
-                parts.append(f'<p>{escape(target)}: {comparison["matched_inputs"]} matched / {comparison["record_count"]}; {comparison["mismatched_inputs"]} mismatched; {comparison["not_comparable_inputs"]} not comparable. <a href="canonical/compare-{target}/showcase.html">Searchable case report</a> · <a href="canonical/compare-{target}/summary.json">Summary and failure bundle paths</a> · <a href="canonical/compare-{target}/junit.xml">JUnit</a></p>')
+                base = f'canonical/compare-{target}'
+                parts.append(f'<h3>{escape(target)}</h3>'
+                             f'<p>{comparison["matched_inputs"]} of {comparison["record_count"]} matched, '
+                             f'{comparison["mismatched_inputs"]} mismatched and '
+                             f'{comparison["not_comparable_inputs"]} were not comparable.</p>'
+                             f'<p><a href="{base}/showcase.html" lang="ja">検索できるケース別レポート</a> · '
+                             f'<a href="{base}/showcase.en.html">Searchable case report</a> · '
+                             f'<a href="{base}/summary.json">Summary and failure bundle paths</a> · '
+                             f'<a href="{base}/junit.xml">JUnit</a></p>')
+        if "avx_comparison" in report:
+            wide = report["avx_comparison"]
+            parts.append("<h2>Intel AVX / AVX2 and OpenPOWER</h2>")
+            if "error" in wide:
+                parts.append(f'<p class="error">{escape(wide["error"])}</p>')
+            else:
+                parts.append(f'<p>{wide["matched_inputs"]} matched / {wide["record_count"]}. '
+                             '<a href="avx/canonical/compare-openpower/showcase.html">256-bit case report</a> · '
+                             '<a href="avx/canonical/compare-openpower/junit.xml">JUnit</a></p>')
     if args.tests:
         parts.append('<h2>Regression and native ABI gates</h2>')
         for gate in [*report["native_tests"], report.get("quality", {})]:

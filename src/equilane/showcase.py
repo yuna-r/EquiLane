@@ -354,9 +354,11 @@ def _filter_options(values: Iterable[str]) -> str:
 def _case_cards(
     cases: tuple[CaseDefinition, ...], vectors_each: int,
     target_roles: tuple[str, ...] | None = None,
+    *, case_input_counts: Mapping[str, int] | None = None,
 ) -> str:
     cards: list[str] = []
     for index, case in enumerate(cases, start=1):
+        count = vectors_each if case_input_counts is None else case_input_counts[case.id]
         description = case.data["description"]
         comparison = case.comparison["mode"]
         tokens = []
@@ -413,7 +415,7 @@ def _case_cards(
               <pre class="signature">{signature}</pre>
               <div class="case-meta">
                 <span>{_text(str(comparison).upper())}</span>
-                <span>{vectors_each} VECTORS</span>
+                <span>{count} {"VECTOR" if count == 1 else "VECTORS"}</span>
                 <span>{_text(isa)}</span>
               </div>
               {guide}
@@ -720,6 +722,14 @@ def render_showcase_html(
     outcome = str(summary["outcome"])
     rate_text = f"{metrics.match_rate:.2f}".rstrip("0").rstrip(".")
     vectors_each = metrics.vectors_per_case
+    counts = summary.get("case_input_counts")
+    # The meter tracks the largest case. A finite domain can have fewer
+    # inputs than the requested count, including a single setzero vector.
+    case_counts = counts if isinstance(counts, dict) else None
+    minimum = min(case_counts.values()) if case_counts else vectors_each
+    unequal = minimum != vectors_each
+    vector_range = f"{minimum:,}–{vectors_each:,}" if unequal else f"{vectors_each:,}"
+    load_label = "Maximum load density" if unequal else "Load density"
     path_executions = metrics.implementation_path_evaluations
     lane_positions = metrics.lane_verdicts
     paired_bit_positions = metrics.bit_positions
@@ -834,7 +844,7 @@ def render_showcase_html(
     path_activity_label = (
         "PATH EXECUTIONS" if native_evidence else "FIXTURE PATH EVALUATIONS"
     )
-    cards = _case_cards(ordered_cases, vectors_each, target_roles)
+    cards = _case_cards(ordered_cases, vectors_each, target_roles, case_input_counts=case_counts)
     element_options = _filter_options(_case_element(case) for case in ordered_cases)
     comparison_options = _filter_options(str(case.comparison["mode"]) for case in ordered_cases)
     guide_isa_options = _filter_options(
@@ -943,7 +953,7 @@ def render_showcase_html(
         <aside class="load-chart-panel" aria-label="Test load spectrum graph">
           <div class="load-chart-label">Standard load scale // 1,000 vectors per case</div>
           <div class="load-profile">Profile // {_text(str(profile).upper())}</div>
-          <div class="load-chart" role="meter" aria-label="Verification density by vectors per case" aria-valuemin="0" aria-valuemax="1000" aria-valuenow="{meter_value}" aria-valuetext="{vectors_each:,} vectors per case; standard load scale {_text(load_text)} percent" style="--load-level:{_text(load_text)}%">
+          <div class="load-chart" role="meter" aria-label="Verification density by vectors per case" aria-valuemin="0" aria-valuemax="1000" aria-valuenow="{meter_value}" aria-valuetext="{vector_range} vectors per case; standard load scale {_text(load_text)} percent" style="--load-level:{_text(load_text)}%">
             <div class="load-chart-frame">
               <div class="load-y-axis" aria-hidden="true">
                 <span class="load-axis-label" style="--level:100%">1000</span>
@@ -959,13 +969,13 @@ def render_showcase_html(
                 <i class="load-gridline" style="--level:25%"></i>
                 <i class="load-gridline" style="--level:0%"></i>
                 <div class="load-bar"></div>
-                <div class="load-marker"><span>ACTUAL // {vectors_each:,}</span></div>
+                <div class="load-marker"><span>{"MAX" if unequal else "ACTUAL"} // {vectors_each:,}</span></div>
               </div>
             </div>
             <div class="load-x-label">VECTORS / CASE</div>
           </div>
-          <div class="load-readout"><strong>{vectors_each:,}</strong><span>ACTUAL VECTORS / CASE</span></div>
-          <div class="load-baseline">Load density {_text(load_text)}% // 1,000 vectors per case = standard</div>
+          <div class="load-readout"><strong>{vector_range}</strong><span>ACTUAL VECTORS / CASE</span></div>
+          <div class="load-baseline">{load_label} {_text(load_text)}% // 1,000 vectors per case = standard</div>
           <div class="load-spectrum-key" aria-hidden="true"></div>
           <div class="load-baseline">Mint → sage → butter → peach load spectrum<br>Failure indication remains red</div>
         </aside>
@@ -1000,7 +1010,7 @@ def render_showcase_html(
     <section id="cases">
       <div class="section-head">
         <div><div class="kicker">Intrinsic → contract → architecture binding</div><h2>Intrinsic catalog</h2></div>
-        <div class="section-code"><span class="case-count" id="case-count" role="status" aria-live="polite" aria-atomic="true">{case_count} / {case_count} cases</span><br>{vectors_each:,} VECTORS / CASE</div>
+        <div class="section-code"><span class="case-count" id="case-count" role="status" aria-live="polite" aria-atomic="true">{case_count} / {case_count} cases</span><br>{vector_range} VECTORS / CASE</div>
       </div>
       <p class="catalog-note" data-intrinsic-coverage="partial">このレポートの {case_count} ケースは Intel Intrinsics Guide 全体の一部です。全 intrinsics の対応完了を意味しません。
       <a href="https://github.com/yuna-r/EquiLane/blob/main/documentation/intrinsic-coverage.json" target="_blank" rel="noopener noreferrer">Guide 3.6.9 の全 7,126 関数に対する収録状況と未収録の一覧</a>を確認できます。</p>

@@ -24,7 +24,7 @@ from equilane.canonical import (  # noqa: E402
 from equilane.cases import load_case_definitions  # noqa: E402
 from equilane.errors import ValidationError  # noqa: E402
 from equilane.fixture import run_fixture  # noqa: E402
-from equilane.generator import generate_artifact  # noqa: E402
+from equilane.generator import case_record_count, generate_artifact  # noqa: E402
 from equilane.isa import load_isa_registry  # noqa: E402
 
 
@@ -50,8 +50,9 @@ class ArtifactValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             artifact = self._input(root)
-            self.assertEqual(artifact.record_count, 508)
-            self.assertEqual(len(artifact.records), 508)
+            expected_count = sum(case_record_count(case, 2) for case in self.cases)
+            self.assertEqual(artifact.record_count, expected_count)
+            self.assertEqual(len(artifact.records), expected_count)
             self.assertEqual(artifact.case_ids, self.cases.ids)
             self.assertTrue(artifact.isa_registry_matches_local)
 

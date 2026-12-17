@@ -81,13 +81,16 @@ class ReportStore:
         if not _REPORT_ID.fullmatch(report_id):
             return None
         candidate = self.root / report_id
-        if candidate.is_symlink():
-            return None
-        directory = candidate.resolve()
-        if directory.parent != self.root:
-            return None
-        report = (directory / "showcase.html").resolve()
-        if report.parent != directory or not report.is_file():
+        try:
+            if candidate.is_symlink():
+                return None
+            directory = candidate.resolve()
+            if directory.parent != self.root:
+                return None
+            report = (directory / "showcase.html").resolve()
+            if report.parent != directory or not report.is_file():
+                return None
+        except (OSError, RuntimeError):  # Concurrent removal or a symlink loop.
             return None
         return report
 

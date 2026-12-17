@@ -8,7 +8,7 @@ EquiLane uses the Intel Intrinsics Guide and results from the Intel implementati
 It checks whether the OpenPOWER, ARM64 NEON, and RISC-V RVV ports reproduce the required behavior.
 The repository includes 268 operations, input generation, bit-level comparison, mismatch replay, and HTML reports.
 
-**The 268 operations do not cover the entire Intel Intrinsics Guide.** EquiLane registers 268 of the 7,126 names in Guide 3.6.9.
+**The 268 operations do not cover the entire Intel Intrinsics Guide.** The standard SSE/SSE2 suite registers 268 of the 7,126 names in Guide 3.6.9.
 There are 78 unregistered SSE names excluding SVML, and 46 unregistered SSE2 names.
 The [coverage audit and missing-name lists](documentation/intrinsic-coverage.json) count aliases and macros as separate names.
 
@@ -89,25 +89,47 @@ Execution errors, unsupported cases, and invalid inputs are reported separately;
 
 ## Input counts and execution paths
 
-`all` runs both of these paths:
+`all` runs the 268 standard operations and five additional Intel and OpenPOWER operations.
 
 | Path | Default input count | Main artifacts |
 |---|---:|---|
 | Call raw C wrappers directly | 268 operations × 3 inputs = 804 per target | `<role>/outputs.jsonl`, `compare-<role>.json` |
 | Pass JSON inputs through the shared C ABI | 265 operations × 8 inputs + 3 setzero inputs = 2,123 per target | `native/<role>/`, `canonical/compare-<role>/` |
+| AVX / AVX2 through the shared C ABI | 5 operations × 8 inputs = 40 each for Intel and OpenPOWER | `avx/native/`, `avx/canonical/compare-openpower/` |
 
-The shared C ABI path checks CPU and floating-point settings before running isolated workers.
+Preflight checks CPU features and sets and clears each of the five exception flags individually.
+Isolated workers read back FP control registers and clear the flags immediately before each operation.
 It retains build evidence and traceability linking each case, symbol, input, and result.
 On Docker hosts other than RISC-V, both VLEN 128 and VLEN 256 are checked.
 `pipeline-summary.json` contains machine-readable counts and stage outcomes.
 
-To search more thoroughly for porting errors, select the `adversarial` profile:
+### Reading floating-point exceptions
+
+The standard suite compares exception sets for **107 operations** involving FP arithmetic, comparisons or conversions.
+The other 161 operations handle integers or move and manipulate bits. The default eight inputs per case include
+**176 regression inputs** with fixed Intel results and flags. They exercise invalid operation, division by zero,
+overflow, underflow and inexact, as well as combined flags and exact results under nearest-even rounding.
+A manually shortened smoke run of one to six inputs per case covers only a subset. Regenerate older inputs and results.
+
+For example, two positive infinities from `1.0 / 0.0` still differ if only one raises `divide-by-zero`.
+In `canonical/compare-<role>/summary.json`, `fp_exceptions.flags_only_inputs` counts differences confined to flags.
+The `missing` and `extra` counts use Intel as the reference for each flag. A failed Intel regression produces
+`reference-error.json` and stops the comparison. Raw wrappers compare output bytes only.
+
+ARM64 Docker hosts use explicit `qemu-x86_64` for the Intel shared C ABI by default.
+Set `EQUILANE_INTEL_QEMU=0` to use Docker's default translation, which can affect NaN signs and exception flags.
+The AVX / AVX2 suite checks Intel CPUID and XGETBV and splits 256-bit vectors into two 128-bit halves on OpenPOWER.
+The default project automatically selects the local AVX pack for replay. To select it explicitly, use `--cases 10_official_suite/avx`.
+
+### Large runs and replay
+
+To search more thoroughly for porting errors, select the `adversarial` profile.
 
 ```sh
 EQUILANE_PROFILE=adversarial ./docker/run.sh all artifacts/adversarial
 ```
 
-By default this runs **135,427 inputs per target**, about 63.8 times the usual eight-input setting.
+The 268 standard operations run **135,427 inputs per target** by default, about 63.8 times the usual eight-input setting.
 It generates 512 inputs for 264 operations. The three `setzero` operations have one unique input each. For `_mm_set1_epi8`, whose only input is an 8-bit value,
 it checks all 256 possible inputs.
 The inputs cover integer overflow boundaries, individual bits and lane order, ±0, subnormals,
@@ -119,7 +141,14 @@ and missing boundary values. A 512-input run does not exhaust every possible com
 Add a setting such as `EQUILANE_COUNT_PER_CASE=2048` to include more inputs.
 Input coverage and the proportion of C execution results that match Intel are separate measurements.
 Every mismatch is checked and retained in `differences.jsonl`.
-Detailed HTML entries and individual replay bundles are limited to the first 128 per comparison by default.
+Every mismatch also gets a replay bundle by default. Use `compare-results --failure-limit N` to cap the number of bundles.
+The adversarial HTML view shows the first 128 details by default. Replay checks the used ISA definitions and their dependencies against the local registry.
+
+`run-native` keeps a verified snapshot in temporary SQLite storage and processes at most 2,048 inputs at a time.
+A failure that prevents completion produces `runner-attempt.json` in the output directory.
+`validate-artifact --kind attempt --manifest <path> --input <vectors>` returns exit code 4 for a valid failure record.
+Set `EQUILANE_CI_URL` to the CI run URL to generate a combined Intel and OpenPOWER `traceability.json` for the standard suite.
+The GitHub Actions smoke workflow collects JUnit and failure artifacts.
 
 To run the test stages as well:
 

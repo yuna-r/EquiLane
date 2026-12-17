@@ -23,6 +23,7 @@ class ContainerNativeSuiteTests(unittest.TestCase):
     def setUpClass(cls):
         cls.functions = native_suite.declarations()
         cls.inputs = native_suite.corpus(cls.functions)
+        cls.samples = len(cls.functions) * 3
 
     def _capture(self, root, target, *, mutate=None):
         directory = root / target
@@ -35,7 +36,7 @@ class ContainerNativeSuiteTests(unittest.TestCase):
         outputs = b"".join(native_suite.encoded(row) for row in rows)
         manifest = {
             "artifact_type": "equilane.native-wrapper-capture", "schema_version": 1,
-            "status": "captured", "target": target, "operations": 254, "samples": 762,
+            "status": "captured", "target": target, "operations": len(self.functions), "samples": self.samples,
             "corpus_sha256": native_suite.digest(inputs), "outputs_sha256": native_suite.digest(outputs),
             "source_sha256": native_suite.source_hashes(),
             "architecture": native_suite.TARGETS[target][1][0],
@@ -51,8 +52,8 @@ class ContainerNativeSuiteTests(unittest.TestCase):
     def test_corpus_covers_every_official_case_and_all_variants(self):
         cases = {path.stem.replace("-", "_") for path in (ROOT / "10_official_suite/cases").glob("*.py")}
         self.assertEqual({name for name, _, _ in self.functions}, cases)
-        self.assertEqual(len(self.inputs["samples"]), 762)
-        self.assertEqual(len({sample["sample"] for sample in self.inputs["samples"]}), 762)
+        self.assertEqual(len(self.inputs["samples"]), self.samples)
+        self.assertEqual(len({sample["sample"] for sample in self.inputs["samples"]}), self.samples)
         by_name = {sample["sample"]: sample for sample in self.inputs["samples"]}
         # Signed zero, a signaling NaN and immediate boundary inputs are bit exact.
         self.assertEqual(by_name["add_f64x2#0"]["arguments"][0]["bytes"],
@@ -68,12 +69,12 @@ class ContainerNativeSuiteTests(unittest.TestCase):
                 self.assertIn(f"returned = {prefix}_add_f64x2(p0,p1)", generated)
                 self.assertIn(f"{prefix}_storeu_f64x2(p0,p1);", generated)
                 self.assertIn("memcpy(actual+0,buffer0,64);", generated)
-                self.assertEqual(generated.count('emit("'), 762)
+                self.assertEqual(generated.count('emit("'), self.samples)
 
     def test_capture_load_rejects_changed_output_even_when_valid_json(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = self._capture(Path(temporary), "arm")
-            self.assertEqual(len(native_suite.load_capture(directory)[1]), 762)
+            self.assertEqual(len(native_suite.load_capture(directory)[1]), self.samples)
             path = directory / "outputs.jsonl"
             path.write_bytes(path.read_bytes().replace(b'"bytes":"00', b'"bytes":"01', 1))
             with self.assertRaisesRegex(ValueError, "hash mismatch"):
@@ -110,7 +111,7 @@ class ContainerNativeSuiteTests(unittest.TestCase):
                 result = native_suite.compare(argparse.Namespace(reference=reference, observed=observed, output=output))
             report = json.loads(output.read_text())
             self.assertEqual(result, 1)
-            self.assertEqual(report["matched"], 761)
+            self.assertEqual(report["matched"], self.samples - 1)
             self.assertEqual(report["mismatch_count"], 1)
             self.assertEqual(report["mismatches"][0], {
                 "sample": "add_f32x4#0", "expected_intel": "00" * 16, "actual": "ff" + "00" * 15})
@@ -206,8 +207,18 @@ class ContainerNativeSuiteTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 code = native_suite.verify_native(argparse.Namespace(target="intel", output=root, jobs=2))
             self.assertEqual(code, 0)
-            self.assertEqual(calls[-2][0], "ctest")
-            self.assertIn("test_native_codegen.py", calls[-1])
+            self.assertEqual(calls[-3][0], "ctest")
+            self.assertIn("test_native_codegen.py", calls[-2])
+            self.assertIn("test_native_adversarial.py", calls[-1])
+
+    def test_report_checks_nested_flag_counts_and_rejects_unverified_totals(self):
+        counts = {"record_count": 8, "fp_exceptions": {"compared_inputs": 8, "missing": {"invalid": 1}}}
+        self.assertTrue(native_suite._same_counts(counts, counts))
+        for changed in (0, True, 1.0):
+            summary = copy.deepcopy(counts)
+            summary["fp_exceptions"]["missing"]["invalid"] = changed
+            self.assertFalse(native_suite._same_counts(summary, counts))
+        self.assertFalse(native_suite._same_counts(counts, {"record_count": 8}))
 
     def test_report_reauthenticates_canonical_evidence_and_rejects_changed_counts(self):
         counts = {"record_count": 1, "matched_inputs": 1, "mismatched_inputs": 0,

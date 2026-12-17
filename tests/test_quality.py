@@ -41,11 +41,11 @@ class QualityTests(unittest.TestCase):
 
     def test_light_metrics_cover_every_case_without_running_heavy_gates(self) -> None:
         metrics = collect_quality_metrics(self.cases)
-        self.assertEqual(metrics.cases, 254)
-        self.assertEqual(metrics.valid_contracts, 254)
-        self.assertEqual(metrics.development_models, 254)
-        self.assertEqual(metrics.standard_boundary_floors, 254)
-        self.assertEqual(metrics.architecture_bindings, 1016)
+        self.assertEqual(metrics.cases, 268)
+        self.assertEqual(metrics.valid_contracts, 268)
+        self.assertEqual(metrics.development_models, 268)
+        self.assertEqual(metrics.standard_boundary_floors, 268)
+        self.assertEqual(metrics.architecture_bindings, 1072)
 
     def test_model_mismatches_are_distinct_from_assertions_and_execution_errors(self):
         evidence = {"case_id": "example", "input_id": "a" * 64}

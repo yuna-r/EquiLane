@@ -211,7 +211,7 @@
         },
         {
           "type": "paragraph",
-          "text": "The common boundary implements LP64 size/offset assertions, strict case-specific\nRFC 8785 decoding, output-capacity negotiation, logical lane encoding, requested\nrounding and FP exception capture. Input preparation precedes flag clearing;\nextraction follows observation. The three public example contracts disable FP\nexception observation, while the internal capture path is independently tested.\nShuffle accepts only the registered literals `0`, `1`, `27` and `255`.\nThe portable adapter remains a development fixture."
+          "text": "The common boundary implements LP64 size/offset assertions, strict case-specific\nRFC 8785 decoding, output-capacity negotiation, logical lane encoding, requested\nrounding and FP exception capture. Before every operation the adapter checks rounding, trap masks and IEEE controls, then verifies the flags are clear. It samples exceptions before encoding the return. The add example reports normalized flags. The set1 and shuffle examples leave flags at zero.\nShuffle accepts only the registered literals `0`, `1`, `27` and `255`.\nThe portable adapter remains a development fixture."
         },
         {
           "type": "paragraph",

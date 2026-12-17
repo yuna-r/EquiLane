@@ -167,7 +167,7 @@
             ],
             [
               "canonical/compare-<role>/failures/",
-              "個別の再実行用ファイル。adversarialの既定は先頭128件まで"
+              "既定で全不一致の再実行用ファイルを保存。compare-results --failure-limit N で制限可能"
             ],
             [
               "pipeline-report.html",
@@ -216,6 +216,16 @@
               "`EQUILANE_BUILD`",
               "`1`",
               "`0`で既存イメージを使う"
+            ],
+            [
+              "`EQUILANE_INTEL_QEMU`",
+              "`1`",
+              "ARM64ホストのIntel共通ABIを明示的にQEMUで実行。0でDocker既定の経路を使用"
+            ],
+            [
+              "`EQUILANE_CI_URL`",
+              "未設定",
+              "CI実行URLを指定して標準268ケースの統合traceability.jsonを生成"
             ],
             [
               "`EQUILANE_RISCV_CPU`",

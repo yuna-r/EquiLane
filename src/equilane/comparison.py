@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -15,7 +15,7 @@ from .artifacts import (
 )
 from .canonical import JSONValue, atomic_write, dump_bytes, write_jsonl
 from .cases import CaseRegistry
-from .compare import compare_result_record_set
+from .compare import ComparisonResult, compare_result_record_set
 from .errors import (
     EXIT_MATCH,
     EXIT_MISMATCH,
@@ -27,7 +27,8 @@ from .errors import (
     ValidationError,
 )
 from .isa import ISARegistry
-from .records import derive_input_id
+from .records import FP_EXCEPTION_ORDER, derive_input_id
+from ._snapshot import IndexedRecords
 from .report import RecordReport, ReportFiles, write_failure_bundle, write_reports
 from .targets import TARGETS, TARGET_TARGETS
 
@@ -77,12 +78,13 @@ def load_comparison_context(
     intel_manifest: str | Path,
     openpower_manifest: str | Path,
     target_role: str = "openpower",
+    stream: bool = False,
 ) -> ComparisonContext:
     """Validate completed artifacts, classifying bad runner output separately."""
 
     if target_role not in TARGET_TARGETS:
         raise ValidationError("unknown comparison target role")
-    inputs = validate_input_artifact(input_manifest, cases, isa_registry)
+    inputs = validate_input_artifact(input_manifest, cases, isa_registry, stream=stream)
 
     def load_result(manifest: str | Path, label: str) -> ResultArtifact:
         try:
@@ -102,10 +104,44 @@ def load_comparison_context(
     )
 
 
-def _check_reference_oracle(context: ComparisonContext, output: Path) -> None:
+@dataclass
+class ExceptionCounts:
+    """Accumulate target flags relative to Intel for successfully observed pairs."""
+
+    compared_inputs: int = 0
+    mismatched_inputs: int = 0
+    flags_only_inputs: int = 0
+    missing: dict[str, int] = field(default_factory=lambda: dict.fromkeys(FP_EXCEPTION_ORDER, 0))
+    extra: dict[str, int] = field(default_factory=lambda: dict.fromkeys(FP_EXCEPTION_ORDER, 0))
+
+    def observe(self, intel: dict, target: dict, comparison: ComparisonResult) -> None:
+        if intel["status"] != "ok" or target["status"] != "ok":
+            return
+        baseline = intel["observed"].get("fp_exceptions")
+        if baseline is None:  # validated records omit flags for non-observing cases
+            return
+        self.compared_inputs += 1
+        actual = target["observed"]["fp_exceptions"]
+        if baseline == actual:
+            return
+        self.mismatched_inputs += 1
+        # Section 15.1 gives every other difference priority over flags.
+        if comparison.first_difference and comparison.first_difference["kind"] == "fp_exceptions":
+            self.flags_only_inputs += 1
+        for flag in set(baseline) - set(actual):
+            self.missing[flag] += 1
+        for flag in set(actual) - set(baseline):
+            self.extra[flag] += 1
+
+    def summary_fields(self) -> dict:
+        return {"fp_exceptions": vars(self).copy()} if self.compared_inputs else {}
+
+
+def check_reference_oracle(context: ComparisonContext, output: Path | None = None) -> None:
     inputs = context.input_artifact
     intel = context.intel_artifact
-    inputs_by_id = {str(record["input_id"]): record for record in inputs.records}
+    inputs_by_id = (inputs.records.by_id if isinstance(inputs.records, IndexedRecords)
+                    else {str(record["input_id"]): record for record in inputs.records})
 
     def fail(input_record: dict[str, JSONValue], regression_id: str, reason: str) -> None:
         vectors = inputs.manifest["test_vectors"]
@@ -120,8 +156,9 @@ def _check_reference_oracle(context: ComparisonContext, output: Path) -> None:
             "regression_id": regression_id,
             "schema_version": 1,
         }
-        output.mkdir(parents=True, exist_ok=True)
-        atomic_write(output / "reference-error.json", dump_bytes(reference_error, newline=True))
+        if output is not None:
+            output.mkdir(parents=True, exist_ok=True)
+            atomic_write(output / "reference-error.json", dump_bytes(reference_error, newline=True))
         raise ReferenceOracleError(reason)
 
     for input_record in inputs.records:
@@ -212,8 +249,7 @@ def compare_artifacts(
     inputs = context.input_artifact
     if failure_limit is not None and (type(failure_limit) is not int or failure_limit < 0):
         raise ValidationError("failure limit must be a nonnegative integer")
-    if failure_limit is None and inputs.manifest["profile"] == "adversarial":
-        failure_limit = 128
+    archive_differences = failure_limit is not None or inputs.manifest["profile"] == "adversarial"
     intel = context.intel_artifact
     openpower = context.openpower_artifact
     if context.target_role not in TARGET_TARGETS:
@@ -233,9 +269,9 @@ def compare_artifacts(
             raise ValidationError(
                 f"comparison output already contains {completion_marker}; use a fresh directory"
             )
-    _check_reference_oracle(context, destination)
+    check_reference_oracle(context, destination)
     reports: list[RecordReport] = []
-    differences: list[dict[str, JSONValue]] = []
+    flags = ExceptionCounts()
     saved_bundles = 0
     saw_unsupported = False
     comparisons = compare_result_record_set(
@@ -257,16 +293,7 @@ def compare_artifacts(
         )
         case = context.cases.get(str(input_record["case_id"]))
         failure_path: str | None = None
-        if failure_limit is not None and comparison.outcome != "match":
-            differences.append({
-                "case_id": case.id, "input_id": input_id,
-                "target_role": context.target_role,
-                "input": input_record, "intel": intel_record, "target": power_record,
-                "comparison": {"outcome": comparison.outcome,
-                               "mismatch_count": comparison.mismatch_count,
-                               "first_difference": comparison.first_difference,
-                               "reason": comparison.reason},
-            })
+        flags.observe(intel_record, power_record, comparison)
         if comparison.outcome == "mismatch" and (failure_limit is None or saved_bundles < failure_limit):
             bundle = write_failure_bundle(
                 output=destination,
@@ -283,9 +310,23 @@ def compare_artifacts(
             saved_bundles += 1
         reports.append(RecordReport(case.id, input_id, comparison, failure_path))
 
-    extra: dict[str, JSONValue] = {}
-    if failure_limit is not None:
-        count, length, digest = write_jsonl(destination / "differences.jsonl", differences)
+    extra: dict[str, JSONValue] = flags.summary_fields()
+    if archive_differences:
+        def differences():
+            for record, comparison in zip(inputs.records, comparisons, strict=True):
+                if comparison.outcome == "match":
+                    continue
+                key = str(record["input_id"])
+                yield {
+                    "case_id": record["case_id"], "input_id": key, "target_role": context.target_role,
+                    "input": record, "intel": intel.records[key], "target": openpower.records[key],
+                    "comparison": {"outcome": comparison.outcome,
+                                   "mismatch_count": comparison.mismatch_count,
+                                   "first_difference": comparison.first_difference,
+                                   "reason": comparison.reason},
+                }
+
+        count, length, digest = write_jsonl(destination / "differences.jsonl", differences())
         extra["differences"] = {"file": "differences.jsonl", "record_count": count,
                                 "byte_length": length, "sha256": digest}
         extra["failure_bundle_limit"] = failure_limit

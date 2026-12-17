@@ -167,7 +167,7 @@
             ],
             [
               "canonical/compare-<role>/failures/",
-              "Individual replay bundles; adversarial retains the first 128 by default"
+              "Replay bundles for every mismatch by default. Use compare-results --failure-limit N to set a cap."
             ],
             [
               "pipeline-report.html",
@@ -216,6 +216,16 @@
               "`EQUILANE_BUILD`",
               "`1`",
               "Set to `0` to use existing images"
+            ],
+            [
+              "`EQUILANE_INTEL_QEMU`",
+              "`1`",
+              "Use explicit QEMU for the Intel shared ABI on ARM64 hosts. Set to 0 to use the default Docker translation."
+            ],
+            [
+              "`EQUILANE_CI_URL`",
+              "Unset",
+              "Set the CI run URL to generate a combined traceability.json for the 268 standard cases."
             ],
             [
               "`EQUILANE_RISCV_CPU`",

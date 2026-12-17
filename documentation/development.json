@@ -17,7 +17,7 @@
       "blocks": [
         {
           "type": "paragraph",
-          "text": "全254操作のnative runnerは、caseの契約を検証して共通C ABIを生成し、Linuxの隔離workerで実際のC symbolを呼びます。Intelの結果を基準に、対象の実装が移植の契約を満たすか検証します。不一致は原因を調査・修正する対象であり、単なるCPU差として合格にはしません。通常の check は従来のPython fixture検証です。"
+          "text": "全268操作のnative runnerは、caseの契約を検証して共通C ABIを生成し、Linuxの隔離workerで実際のC symbolを呼びます。Intelの結果を基準に、対象の実装が移植の契約を満たすか検証します。不一致は原因を調査・修正する対象であり、単なるCPU差として合格にはしません。通常の check は従来のPython fixture検証です。"
         },
         {
           "type": "code",
@@ -100,6 +100,68 @@
         {
           "type": "paragraph",
           "text": "verify-replay の相対結果pathはfailure bundleを基準に解決されます。別の場所へ保存した再実行結果を指定する場合は、上の例のように絶対pathを渡します。"
+        },
+        {
+          "type": "paragraph",
+          "text": "run-native は検証済みの入力を一時ファイルに保持し、一定件数ずつ実行します。実行全体が失敗して通常の結果を確定できない場合は、runner-attempt.json に失敗段階と診断コードを記録します。個別入力で隔離workerが受けたシグナルはその入力の結果に記録します。CIでは対象ごとに診断ファイルを検査します。診断が有効でも実行は失敗しているので、次のコマンドは終了コード4を返します。"
+        },
+        {
+          "type": "code",
+          "language": "sh",
+          "text": "equilane validate-artifact --kind attempt --input artifacts/vectors --manifest artifacts/native/arm/runner-attempt.json"
+        }
+      ]
+    },
+    {
+      "id": "ci-smoke-traceability",
+      "level": 2,
+      "title": "CIのsmokeテストと統合トレーサビリティ",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "text": "Native smoke はプルリクエスト、mainへのpush、手動実行で動きます。268ケースで各32入力を指定し、3つの setzero を各1入力にした合計8,483入力を1回だけ生成します。IntelとOpenPOWERのDockerジョブは同じ入力を使います。OpenPOWERはQEMUによる観測です。"
+        },
+        {
+          "type": "table",
+          "columns": [
+            "CI成果物",
+            "展開先"
+          ],
+          "rows": [
+            [
+              "smoke-vectors",
+              "results/vectors/"
+            ],
+            [
+              "smoke-intel",
+              "results/native/intel/"
+            ],
+            [
+              "smoke-openpower",
+              "results/native/openpower/"
+            ],
+            [
+              "smoke-comparison",
+              "results/"
+            ]
+          ]
+        },
+        {
+          "type": "paragraph",
+          "text": "比較結果は results/canonical/compare-openpower/ にあります。junit.xml に判定を記録し、不一致ごとに failures/ 以下に再実行バンドルを保存します。Intel回帰入力の期待値に違反すると reference-error.json を出力し、移植先の不一致としては数えません。比較を完了できなかった場合、CIはエラーを示すJUnitを残します。"
+        },
+        {
+          "type": "paragraph",
+          "text": "両方のnative証跡が揃うと、CIは標準268ケースの traceability.json を生成し、traceability-report.json にそのSHA-256を記録します。Intel Guideの出典、両実装のソースとビルド、実測結果を結びます。known_failure は記録した入力・環境・ビルドでの観測です。次回の比較でも不一致は失敗のまま扱います。命令選択は推定しません。"
+        },
+        {
+          "type": "paragraph",
+          "text": "再検証は同じコミットのソースで行います。EQUILANE_CI_URL に元のCI実行のHTTPS URLを指定し、次を実行してください。--verify を外すと、認証済みの入力と両者のnative結果からファイルを再生成します。ローカルのDocker実行でCI URLを指定しない場合も、対象別の native-traceability.json は保存されます。"
+        },
+        {
+          "type": "code",
+          "language": "sh",
+          "text": "python3 -m equilane.traceability --directory results --ci-url \"$EQUILANE_CI_URL\" --verify"
         }
       ]
     },
@@ -110,7 +172,7 @@
       "blocks": [
         {
           "type": "paragraph",
-          "text": "adversarial profileは、Intel Intrinsicsの移植で見落としやすい入力を、254個の既存case契約から生成します。戻り値の正解は生成器では計算しません。同じ入力をIntel側と移植先のC実装へ渡し、実測結果を比較します。"
+          "text": "adversarial profileは、Intel Intrinsicsの移植で見落としやすい入力を、268個の既存case契約から生成します。戻り値の正解は生成器では計算しません。同じ入力をIntel側と移植先のC実装へ渡し、実測結果を比較します。"
         },
         {
           "type": "code",
@@ -119,7 +181,7 @@
         },
         {
           "type": "paragraph",
-          "text": "既定は512入力/caseです。ただし _mm_set1_epi8 は8bit scalarが1個で、許可された環境の一意入力は256個だけです。このcaseは全256個で打ち切り、253×512 + 256 = 129,792入力/対象を生成します。存在しない入力を作ったり、重複を件数へ加えたりしません。"
+          "text": "標準の268ケースでは既定で264ケースが各512入力、_mm_set1_epi8 は全256入力、3つの setzero は各1入力です。1対象あたりの合計は135,427入力です。"
         },
         {
           "type": "table",
@@ -156,7 +218,7 @@
         },
         {
           "type": "paragraph",
-          "text": "契約の許可即値やアライメント、丸めモードは変更しません。たとえばnearest_evenだけのcaseを他の丸めモードで実行することはありません。smokeなど既存profileの入力順序とseedは変えず、adversarialだけ独立した構造化入力とseed付きraw-bit入力を追加します。"
+          "text": "許可された即値、アライメント、丸めモードを維持します。FP例外を比較するケースでは、Intelの期待値を定義した回帰入力を優先します。adversarial は構造化入力と seed 付きのビット列で残りを埋めます。"
         },
         {
           "type": "code",
@@ -173,7 +235,7 @@
         },
         {
           "type": "paragraph",
-          "text": "adversarialの比較は全入力を判定し、不一致・比較不能の全件をdifferences.jsonlへ保存します。HTMLの詳細と個別replay bundleの既定上限は各比較128件です。全件の集計は維持します。compare-results --failure-limitで個別ファイル数を調整できます。"
+          "text": "adversarial では不一致と比較不能の全件を differences.jsonl に保存し、不一致ごとに再実行用のバンドルを生成します。既定の128件という上限はHTMLの詳細表示にだけ適用します。個別ファイル数を制限する場合は compare-results --failure-limit N を指定します。指定するとHTMLの詳細表示にも同じ上限を使い、集計と differences.jsonl には全件を残します。"
         }
       ]
     },
@@ -193,7 +255,7 @@
         },
         {
           "type": "paragraph",
-          "text": "Intel / OpenPOWER / ARM64 / RISC-V64の254操作を各3入力で実行し、Intelの結果を基準に\n3対象を比較します。出力先は `artifacts/docker/`、別の出力先も第2引数で指定できます。\n不一致は隠さず記録し、採取後の比較は終了コード1になります。"
+          "text": "Intel / OpenPOWER / ARM64 / RISC-V64の268操作を各3入力で実行し、Intelの結果を基準に\n3対象を比較します。出力先は `artifacts/docker/`、別の出力先も第2引数で指定できます。\n不一致は隠さず記録し、採取後の比較は終了コード1になります。"
         },
         {
           "type": "code",
@@ -223,7 +285,7 @@
         {
           "type": "code",
           "language": "json",
-          "text": "{\"case_count\":254,\"record_count\":2032,\"status\":\"pass\"}"
+          "text": "{\"case_count\":268,\"record_count\":2123,\"status\":\"pass\"}"
         },
         {
           "type": "paragraph",
@@ -249,7 +311,7 @@
         {
           "type": "code",
           "language": "text",
-          "text": "Verification metrics\n  cases                                         254\n  trials                                    254,000\n  implementation-path evaluations          508,000\n  lane verdicts                           1,131,000\n  bit positions                          30,016,000\n  match rate                                   100%\n  mismatch                                         0"
+          "text": "Verification metrics\n  cases                                         268\n  trials                                    264,259\n  implementation-path evaluations          528,518\n  lane verdicts                           1,143,106\n  bit positions                          31,137,152"
         },
         {
           "type": "paragraph",
@@ -262,7 +324,7 @@
         {
           "type": "code",
           "language": "text",
-          "text": "Quality metrics\n  valid contracts              254 / 254\n  portable models              254 / 254\n  standard boundary floors     254 / 254\n  architecture bindings      1016 / 1016\n  contract drift                       0"
+          "text": "Quality metrics\n  valid contracts              268 / 268\n  portable models              268 / 268\n  standard boundary floors     268 / 268\n  architecture bindings      1072 / 1072\n  contract drift                       0"
         },
         {
           "type": "paragraph",
@@ -350,7 +412,7 @@
         },
         {
           "type": "paragraph",
-          "text": "254ケース × 1,000 vectorsで254,000 trials。両経路あわせて508,000 fixture evaluations、\n1,131,000 lane verdicts、30,016,000 paired bit positionsを照合します。境界値や特殊値を含む\ndeterministic streamをどれだけ通したかは、レポートの矩形ロードグラフにも出ます。"
+          "text": "268ケースで各1,000入力を指定すると、入力数の上限がある4ケースを含めて264,259入力になります。1対象との比較では、両経路で528,518回のfixture評価、1,143,106レーン、31,137,152ビット位置の判定に相当します。HTMLのグラフに入力数の範囲と最大値、各ケースのカードに実際の入力数を表示します。"
         },
         {
           "type": "paragraph",
@@ -406,7 +468,7 @@
       "blocks": [
         {
           "type": "paragraph",
-          "text": "Repositoryの一番上に来る[`10_official_suite/`](../10_official_suite)へ、\n254個のcontractと、Intel / OpenPOWER / ARM / RISC-Vそれぞれの全254操作をまとめてあります。"
+          "text": "Repositoryの一番上に来る[`10_official_suite/`](../10_official_suite)へ、\n268個のcontractと、Intel / OpenPOWER / ARM / RISC-Vそれぞれの全268操作をまとめてあります。"
         },
         {
           "type": "table",
@@ -518,7 +580,7 @@
         },
         {
           "type": "paragraph",
-          "text": "共通の境界値、乱数生成、lane処理は見えません。変換、比較、shuffle、packにも\n同じ粒度のfamilyがあり、公式254ケースはすべてこの形に揃っています。"
+          "text": "共通の境界値、乱数生成、lane処理は見えません。変換、比較、shuffle、packにも\n同じ粒度のfamilyがあり、公式268ケースはすべてこの形に揃っています。"
         },
         {
           "type": "code",
@@ -568,9 +630,9 @@
       ]
     },
     {
-      "id": "収録している254ケース",
+      "id": "収録している268ケース",
       "level": 2,
-      "title": "収録している254ケース",
+      "title": "収録している268ケース",
       "blocks": [
         {
           "type": "list",
@@ -595,7 +657,7 @@
         },
         {
           "type": "paragraph",
-          "text": "254ケースすべてをportable fixtureで確認でき、公式Intel/OpenPOWER/ARM/RISC-V sourceにも\n全254操作が揃っています。"
+          "text": "268ケースすべてをportable fixtureで確認でき、公式Intel/OpenPOWER/ARM/RISC-V sourceにも\n全268操作が揃っています。"
         }
       ]
     },
@@ -617,7 +679,7 @@
         {
           "type": "code",
           "language": "python",
-          "text": "CASE_YAML = \"\"\"\nschema_version: 1\nid: sse2.add.f64x2.default\ndescription: two-lane IEEE 754 binary64 addition\n\nintel:\n  symbol: intel_mm_add_pd\n  required_isa: [sse2]\n\nopenpower:\n  symbol: power_mm_add_pd\n  required_isa: [power8, vsx]\n\narm:\n  symbol: arm_mm_add_pd\n  required_isa: [neon]\n\nriscv:\n  symbol: riscv_mm_add_pd\n  required_isa: [rvv]\n\nsignature:\n  arguments:\n    - {name: a, type: vector, element: f64, lanes: 2}\n    - {name: b, type: vector, element: f64, lanes: 2}\n  return: {type: vector, element: f64, lanes: 2}\n\ninput_domain: {exclude: []}\ncomparison: {mode: bit_exact}\nenvironment:\n  fp_rounding_modes: [nearest_even]\n  observe_fp_exceptions: false\ntags: []\n\"\"\"\n\nfrom equilane.casepack_families import float_binary_case\n\n\nCASE_ID, MINIMUM_COUNTS, candidates, execute = float_binary_case(\n    \"sse2.add.f64x2.default\", \"f64x2\", \"+\")"
+          "text": "CASE_YAML = \"\"\"\nschema_version: 1\nid: sse2.add.f64x2.default\ndescription: two-lane IEEE 754 binary64 addition\n\nintel:\n  symbol: intel_mm_add_pd\n  required_isa: [sse2]\n\nopenpower:\n  symbol: power_mm_add_pd\n  required_isa: [power8, vsx]\n\narm:\n  symbol: arm_mm_add_pd\n  required_isa: [neon]\n\nriscv:\n  symbol: riscv_mm_add_pd\n  required_isa: [rvv]\n\nsignature:\n  arguments:\n    - {name: a, type: vector, element: f64, lanes: 2}\n    - {name: b, type: vector, element: f64, lanes: 2}\n  return: {type: vector, element: f64, lanes: 2}\n\ninput_domain:\n  exclude: []\n\ncomparison:\n  mode: bit_exact\n\nenvironment:\n  fp_rounding_modes: [nearest_even]\n  observe_fp_exceptions: true\n\nregressions:\n  fp-invalid.v1:\n    input_id: \"d164d8fc92e2aafd32e8120156de4295ef8f9eb7dd5777c7bc611c5e1bbb5c43\"\n    expected_intel:\n      status: ok\n      observed:\n        fp_exceptions: [invalid]\n        return: {\"element\": \"f64\", \"lanes\": [\"0x7ff8000000000001\", \"0x0000000000000000\"]}\n  fp-overflow.v1:\n    input_id: \"1b5c76a9a5ace318d4fce89e3edca2dd5e4c0c3212896246ee4c12de0021f84e\"\n    expected_intel:\n      status: ok\n      observed:\n        fp_exceptions: [overflow, inexact]\n        return: {\"element\": \"f64\", \"lanes\": [\"0x7ff0000000000000\", \"0x0000000000000000\"]}\n  fp-inexact.v1:\n    input_id: \"582d84d018297cb3f9ea05e501bd3f2139bb8763a6b0d23d6e3c5f6acc25fc7c\"\n    expected_intel:\n      status: ok\n      observed:\n        fp_exceptions: [inexact]\n        return: {\"element\": \"f64\", \"lanes\": [\"0x3ff0000000000001\", \"0x0000000000000000\"]}\n\ntags: []\n\"\"\"\n\nfrom equilane.casepack_families import float_binary_case\n\n\nCASE_ID, MINIMUM_COUNTS, candidates, execute = float_binary_case(\"sse2.add.f64x2.default\", \"f64x2\", \"+\")"
         },
         {
           "type": "paragraph",
@@ -744,7 +806,7 @@
         {
           "type": "code",
           "language": "text",
-          "text": "EquiLane/\n├── 10_official_suite/     # 254 cases + 4アーキテクチャ各254操作\n├── src/equilane/             # CLIとartifact処理\n├── adapters/              # native / portable adapter\n├── contracts/             # ISA registry\n├── tests/                 # framework自身のテスト\n└── equilane.toml             # 使用するsuiteの指定"
+          "text": "EquiLane/\n├── 10_official_suite/     # 268 cases + 4アーキテクチャ各268操作\n├── src/equilane/             # CLIとartifact処理\n├── adapters/              # native / portable adapter\n├── contracts/             # ISA registry\n├── tests/                 # framework自身のテスト\n└── equilane.toml             # 使用するsuiteの指定"
         },
         {
           "type": "paragraph",
@@ -815,6 +877,10 @@
         {
           "type": "paragraph",
           "text": "Development fixtureの成果物を使う場合は`--allow-development-fixtures`が必要です。\nこの指定を付けてもnative evidenceにはなりません。"
+        },
+        {
+          "type": "paragraph",
+          "text": "再実行時にはバンドルで使用するISA定義をローカルのレジストリと照合します。未使用のISAトークンの追加は許可し、使用中のトークンの意味が変わった場合は実行前に拒否します。"
         }
       ]
     },
@@ -834,10 +900,10 @@
           "ordered": false,
           "items": [
             "Dockerのraw wrapper検証と、共通C ABIの run-native は別の検証経路です。",
-            "CPU feature、IEEE制御、4丸めモード、FP例外の事前probeを実行し、build-evidence.json と native-traceability.json を保存します。",
+            "事前検査ではCPU機能、IEEE制御、4つの丸めモードを確認します。5種類の例外フラグを1つずつ設定して読み戻し、消去後に0になることも確認します。各演算の直前に丸めと制御レジスタを再確認し、実行証跡として build-evidence.json と native-traceability.json を保存します。",
             "native replay は認証済み単一入力を隔離workerで再実行します。",
             "QEMUで採取した結果はエミュレータの観測です。",
-            "既定の公式case packはFP例外観測を無効にしています。FP例外を観測する独自caseには仕様に従ったregression witnessが必要です。",
+            "標準のSSE/SSE2スイートでは、算術・比較・最小値・最大値・変換の107ケースで、戻り値のビット列と独立にFP例外を比較します。観測対象の各ケースにはIntelの期待値を固定した回帰入力があります。`fp_exceptions` が空配列なら例外なし、観測を無効にしたケースではこの項目自体を省略します。",
             "個別機能の検証完了状態は native-contract.json と保存された実行証跡を参照してください。"
           ]
         }

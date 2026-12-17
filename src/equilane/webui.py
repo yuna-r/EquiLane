@@ -242,7 +242,7 @@ _DASHBOARD = r'''<!doctype html>
     };
     const selectReport = report => {
       let url = reportURL(report.url);
-      if (url && document.documentElement.lang === 'en') url = url.replace(/\.html(?=$|[?#])/, '.en.html');
+      if (url && document.documentElement?.lang === 'en') url = url.replace(/\.html(?=$|[?#])/, '.en.html');
       if (!url) { notice('このレポートのURLを開けません。履歴を再取得してください。'); return; }
       state.selectedId = report.id;
       el('report-title').textContent = 'レポートを読む';

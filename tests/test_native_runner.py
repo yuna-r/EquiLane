@@ -38,6 +38,8 @@ def synthetic_worker(mode, case, records, role, connection):
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         if mode == "exit-before-start":
             os._exit(17)
+        if mode == "timeout-before-start":
+            time.sleep(5)
         for record in records:
             connection.send(("started", record["input_id"]))
             if record["sequence"] == 1:
@@ -51,6 +53,10 @@ def synthetic_worker(mode, case, records, role, connection):
                     connection.send(("result", bad))
                     continue
             connection.send(("result", native._error(record, role, "runtime_error", "synthetic_response")))
+            if mode == "exit-between-calls":
+                os._exit(17)
+            if mode == "timeout-between-calls":
+                time.sleep(5)
     finally:
         connection.close()
 
@@ -102,10 +108,17 @@ class NativeIPCAndABITests(unittest.TestCase):
         self.assertEqual(results[0]["error"]["code"], "execution_timeout")
         self.assertEqual([r["error"]["code"] for r in results[1:]], ["synthetic_response"] * 2)
 
-    def test_worker_exit_before_call_is_an_infrastructure_error_for_each_input(self):
-        results = self._execute("exit-before-start")
-        self.assertEqual([r["status"] for r in results], ["infrastructure_error"] * 3)
-        self.assertEqual({r["error"]["code"] for r in results}, {"worker_exit"})
+    def test_worker_failure_without_a_started_call_never_blames_an_unexecuted_input(self):
+        for event, reason in (("exit", "exited"), ("timeout", "timed out")):
+            for phase, completed in (("before-start", []), ("between-calls", [1])):
+                mode = f"{event}-{phase}"
+                before = {p.pid for p in mp.active_children()}
+                progress = []
+                with self.subTest(mode=mode), patch("equilane.native._batch", synthetic_worker):
+                    with self.assertRaisesRegex(RunnerError, f"{reason} with no active input"):
+                        native._execute(mode, self.cases, self.records, "arm", 0.25, 1, progress.append)
+                    self.assertEqual(progress, completed)
+                    self.assertEqual({p.pid for p in mp.active_children()} - before, set())
 
     def test_worker_cannot_replace_an_authenticated_input_identity(self):
         before = {p.pid for p in mp.active_children()}
@@ -136,7 +149,7 @@ class NativeIPCAndABITests(unittest.TestCase):
             "operands": self.records[0]["operands"], "buffers": {}, "immediates": {},
         }))
         self.assertEqual(captured["rounding"], 0)
-        self.assertEqual(actual["observed"], {"return": expected})
+        self.assertEqual(actual["observed"], {"return": expected, "fp_exceptions": []})
 
     def test_abi_cannot_claim_output_larger_than_supplied_capacity(self):
         callback_type = ct.CFUNCTYPE(ct.c_int, ct.POINTER(native.ABIInput), ct.POINTER(native.ABIOutput))
@@ -150,6 +163,30 @@ class NativeIPCAndABITests(unittest.TestCase):
 
         with self.assertRaisesRegex(RunnerError, "capacity"):
             native._call(callback, self.case, self.records[0], "arm")
+
+    def test_abi_unknown_code_is_fatal_but_resource_error_is_recoverable(self):
+        with self.assertRaisesRegex(RunnerError, "unknown ABI call code"):
+            native._call(lambda *_: 99, self.case, self.records[0], "arm")
+        result = native._call(lambda *_: 3, self.case, self.records[0], "arm")
+        self.assertEqual(result["status"], "infrastructure_error")
+
+    def test_unobserved_and_non_ok_results_cannot_contain_flags(self):
+        callback_type = ct.CFUNCTYPE(ct.c_int, ct.POINTER(native.ABIInput), ct.POINTER(native.ABIOutput))
+        for enabled in (True, False):
+            data = copy.deepcopy(self.case.data)
+            if not enabled:
+                data["environment"]["observe_fp_exceptions"] = False
+                data.pop("regressions", None)
+            case = validate_case_definition(data, isa_registry=self.isa)
+
+            @callback_type
+            def callback(_argument, output):
+                output.contents.normalized_fp_exceptions = 1
+                output.contents.status = 3 if enabled else 0
+                return 0
+
+            with self.subTest(enabled=enabled), self.assertRaisesRegex(RunnerError, "unexpected ABI FP"):
+                native._call(callback, case, self.records[0], "arm")
 
     def test_unknown_observed_fp_flag_cannot_be_published(self):
         data = copy.deepcopy(self.case.data)

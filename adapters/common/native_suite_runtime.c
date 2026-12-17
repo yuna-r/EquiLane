@@ -4,9 +4,6 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__x86_64__)
-#include <xmmintrin.h>
-#endif
 
 #pragma STDC FENV_ACCESS ON
 
@@ -167,21 +164,8 @@ int ns_init(ns_context *c, const ioitf_input *input, ioitf_output *output, int o
     }
     return 1;
 }
-static void ns_restore_controls(ns_context *c) {
-#if defined(__x86_64__)
-    _mm_setcsr((unsigned)c->saved_fp_control);
-#elif defined(__aarch64__)
-    __asm__ volatile("msr fpcr,%0" :: "r"(c->saved_fp_control));
-#elif defined(__powerpc64__)
-    double fpscr; memcpy(&fpscr,&c->saved_fp_control,sizeof(fpscr));
-    typedef unsigned int ns_vscr __attribute__((vector_size(16)));
-    ns_vscr vscr; memcpy(&vscr,c->saved_vector_control,sizeof(vscr));
-    __asm__ volatile("mtfsf 255,%0" :: "f"(fpscr));
-    __asm__ volatile("mtvscr %0" :: "v"(vscr));
-#endif
-}
 void ns_destroy(ns_context *c) {
-    if (c->environment_active) { (void)fesetenv(&c->saved_environment); ns_restore_controls(c); c->environment_active=0; }
+    if (c->environment_active) { (void)ns_fp_restore(&c->saved_environment); c->environment_active=0; }
     for (int i=0;i<c->buffer_count;++i) free(c->buffers[i].data);
     free(c->tokens); c->tokens=NULL;
 }
@@ -255,43 +239,18 @@ int ns_capacity(ns_context *c, ioitf_output *output, const char *element, int wi
     return output->return_size<=output->return_capacity && output->effects_size<=output->effects_capacity;
 }
 int ns_begin(ns_context *c, uint32_t rounding) {
-    static const int modes[]={FE_TONEAREST,FE_TOWARDZERO,FE_UPWARD,FE_DOWNWARD};
-    if (rounding>3 || fegetenv(&c->saved_environment)!=0) return 0;
+    if (!ns_fp_save(&c->saved_environment)) return 0;
     c->environment_active=1;
-#if defined(__x86_64__)
-    c->saved_fp_control=_mm_getcsr();
-#elif defined(__aarch64__)
-    __asm__ volatile("mrs %0,fpcr" : "=r"(c->saved_fp_control));
-#elif defined(__powerpc64__)
-    double fpscr; typedef unsigned int ns_vscr __attribute__((vector_size(16))); ns_vscr vscr;
-    __asm__ volatile("mffs %0" : "=f"(fpscr)); memcpy(&c->saved_fp_control,&fpscr,sizeof(fpscr));
-    __asm__ volatile("mfvscr %0" : "=v"(vscr)); memcpy(c->saved_vector_control,&vscr,sizeof(vscr));
-#endif
-    if (fesetenv(FE_DFL_ENV)!=0 || fesetround(modes[rounding])!=0 || feclearexcept(FE_ALL_EXCEPT)!=0) return 0;
-#if defined(__x86_64__)
-    /* Preserve the rounding mode just selected while clearing FTZ and DAZ. */
-    _mm_setcsr(_mm_getcsr() & ~((1U<<15)|(1U<<6)));
-#elif defined(__aarch64__)
-    uint64_t fpcr; __asm__ volatile("mrs %0,fpcr" : "=r"(fpcr));
-    fpcr &= ~((UINT64_C(1)<<24)|(UINT64_C(1)<<25)|(UINT64_C(1)<<19)|UINT64_C(0x9f00));
-    __asm__ volatile("msr fpcr,%0" :: "r"(fpcr));
-#elif defined(__powerpc64__)
-    /* The vector non-Java bit is outside glibc fenv_t. */
-    typedef unsigned int ns_vscr_reset __attribute__((vector_size(16)));
-    ns_vscr_reset default_vscr={0,0,0,0}; __asm__ volatile("mtvscr %0" :: "v"(default_vscr));
-#endif
-    __asm__ volatile("" ::: "memory"); return 1;
+    return ns_fp_prepare(rounding);
 }
 int ns_end(ns_context *c, uint32_t *flags) {
-    __asm__ volatile("" ::: "memory");
-    int observed=fetestexcept(FE_ALL_EXCEPT); uint32_t normalized=0;
-    if (observed&FE_INVALID) normalized|=IOITF_FP_INVALID;
-    if (observed&FE_DIVBYZERO) normalized|=IOITF_FP_DIVIDE_BY_ZERO;
-    if (observed&FE_OVERFLOW) normalized|=IOITF_FP_OVERFLOW;
-    if (observed&FE_UNDERFLOW) normalized|=IOITF_FP_UNDERFLOW;
-    if (observed&FE_INEXACT) normalized|=IOITF_FP_INEXACT;
-    int status=fesetenv(&c->saved_environment); ns_restore_controls(c); c->environment_active=0; *flags=normalized;
-    return observed>=0 && status==0;
+    uint32_t captured;
+    int measured = ns_fp_read(&captured);
+    int restored = ns_fp_restore(&c->saved_environment);
+    c->environment_active=0;
+    if (!measured || !restored) return 0;
+    if (flags) *flags=captured;
+    return 1;
 }
 void ns_encode(ns_context *c, ioitf_output *output, const char *element, int width, int lanes, int scalar, const void *data) {
     output->return_size=ns_return_json(output->encoded_return_value,element,width,lanes,scalar,data);

@@ -34,7 +34,23 @@ comparison:
 
 environment:
   fp_rounding_modes: [nearest_even]
-  observe_fp_exceptions: false
+  observe_fp_exceptions: true
+
+regressions:
+  fp-invalid.v1:
+    input_id: "1c888167303d8df35594e3c96e32831986a9f2185b1818f470e5428fa3c04bc5"
+    expected_intel:
+      status: ok
+      observed:
+        fp_exceptions: [invalid]
+        return: {"bits": "0x8000000000000000", "element": "i64"}
+  fp-inexact.v1:
+    input_id: "c4bf5d58538eda9c3b659a9094aa745022ed19cf0f137b4109f9e98713cefe03"
+    expected_intel:
+      status: ok
+      observed:
+        fp_exceptions: [inexact]
+        return: {"bits": "0x0000000000000002", "element": "i64"}
 
 tags: [nan-sensitive, rounding-sensitive, signedness-sensitive]
 """

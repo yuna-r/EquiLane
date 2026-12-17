@@ -17,7 +17,7 @@ from equilane.cases import load_case_definitions, validate_case_definition
 from equilane.generator import generate_artifact
 from equilane.isa import load_isa_registry
 from equilane.native_codegen import BLOCKS, generate_native_suite, native_compile_flags, raw_declarations
-from equilane.records import derive_input_id, validate_result_record
+from equilane.records import FP_EXCEPTION_ORDER, derive_input_id, validate_result_record
 
 ROOT = Path(__file__).resolve().parents[1]
 ROLES = {"x86_64": "intel", "amd64": "intel", "aarch64": "arm", "arm64": "arm",
@@ -69,17 +69,23 @@ class NativeEncodedExecutionTests(unittest.TestCase):
         command = ["clang", *native_compile_flags(cls.role), "-fPIC", "-shared", "-I" + str(ROOT),
                    "-I" + str(ROOT / "include"), str(generated),
                    str(ROOT / "adapters/common/native_suite_runtime.c"),
+                   str(ROOT / "adapters/common/native_preflight.c"),
+                   str(ROOT / "tests/native/fp_faults.c"),
+                   "-Wl,--wrap=fesetround,--wrap=fegetround,--wrap=fesetexcept,--wrap=feclearexcept",
                    *(str(ROOT / "10_official_suite" / cls.role / (block + ".c")) for block in BLOCKS),
                    "-lm", "-o", str(cls.library_path)]
         subprocess.run(command, check=True, capture_output=True, timeout=300)
         cls.library = ctypes.CDLL(str(cls.library_path))
+        cls.library.equilane_preflight.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        cls.library.inject_fp_fault.argtypes = [ctypes.c_int]
+        cls.library.inject_fp_fault.restype = None
         cls.library.equilane_symbol_count.restype = ctypes.c_size_t
         cls.library.equilane_symbol_at.argtypes = [ctypes.c_size_t]
         cls.library.equilane_symbol_at.restype = ctypes.c_char_p
         cls.library.equilane_lookup.argtypes = [ctypes.c_char_p]
         cls.library.equilane_lookup.restype = ctypes.c_void_p
         generated_inputs = generate_artifact(cases=cls.cases, isa_registry=cls.isa,
-                                             output=cls.directory / "vectors", count_per_case=3,
+                                             output=cls.directory / "vectors", count_per_case=8,
                                              retain_records=True)
         cls.records = generated_inputs.records
         cls.by_case = {record["case_id"]: record for record in cls.records}
@@ -97,6 +103,12 @@ class NativeEncodedExecutionTests(unittest.TestCase):
         result = function(ctypes.byref(input_record), ctypes.byref(output_record))
         observed = {}
         if result == 0 and output_record.status == 0:
+            if case.environment["observe_fp_exceptions"]:
+                self.assertEqual(output_record.flags & ~31, 0)
+                observed["fp_exceptions"] = [name for bit, name in enumerate(FP_EXCEPTION_ORDER)
+                                              if output_record.flags & (1 << bit)]
+            else:
+                self.assertEqual(output_record.flags, 0)
             if case.signature["return"]["type"] != "void":
                 observed["return"] = json.loads(bytes(returned[:output_record.return_size]))
             if any(argument["type"] == "pointer" for argument in case.signature["arguments"]):
@@ -123,13 +135,64 @@ class NativeEncodedExecutionTests(unittest.TestCase):
         for record in self.records:
             case = self.cases.get(str(record["case_id"]))
             with self.subTest(case=case.id, input=record["input_id"]):
-                code, output, observed = self.call(case, self.payload(record))
+                code, output, observed = self.call(case, self.payload(record), capacity=8192)
                 self.assertEqual((code, output.status), (0, 0))
                 result = {"schema_version": 1, "case_id": case.id, "input_id": record["input_id"],
                           "runner": self.role, "status": "ok", "duration_ns": 0, "observed": observed}
                 validate_result_record(result, case, role=self.role, input_record=record)
+                if self.role == "intel" and record["generation"]["class"] == "regression":
+                    regression = case.data["regressions"][record["generation"]["regression_id"]]
+                    self.assertEqual(observed, regression["expected_intel"]["observed"])
                 cases_seen.add(case.id)
         self.assertEqual(len(cases_seen), len(self.cases))
+
+    def test_preflight_rejects_extra_or_uncleared_flags_and_wrong_rounding(self):
+        probe = ctypes.create_string_buffer(4096)
+        for fault in (1, 2, 3):
+            with self.subTest(fault=fault):
+                self.library.inject_fp_fault(fault)
+                try:
+                    self.assertNotEqual(self.library.equilane_preflight(probe, len(probe)), 0)
+                finally:
+                    self.library.inject_fp_fault(0)
+                    self.assertEqual(self.library.equilane_preflight(probe, len(probe)), 0)
+        self.assertEqual(json.loads(probe.value)["fp_exception_flags"], FP_EXCEPTION_ORDER)
+
+    def test_per_input_readback_failure_is_an_abi_call_failure(self):
+        case = self.cases.get("sse2.div.f32x4.default")
+        for fault in (1, 3):
+            with self.subTest(fault=fault):
+                self.library.inject_fp_fault(fault)
+                try:
+                    code, output, _ = self.call(case, self.payload(self.by_case[case.id]))
+                    self.assertEqual(code, 3)  # IOITF_CALL_RESOURCE_ERROR
+                    self.assertEqual((output.return_size, output.effects_size, output.flags), (0, 0, 0))
+                finally:
+                    self.library.inject_fp_fault(0)
+
+    def test_division_captures_each_exception_and_clears_between_calls(self):
+        case = self.cases.get("sse2.div.f32x4.default")
+        zero, one, two, three = "0x00000000", "0x3f800000", "0x40000000", "0x40400000"
+        half, largest, smallest = "0x3f000000", "0x7f7fffff", "0x00000001"
+        vectors = [
+            ([one], [zero], 2),
+            ([zero], [zero], 1),
+            ([largest], [half], 4 | 16),
+            ([smallest], [two], 8 | 16),
+            ([one], [three], 16),
+            ([zero, one, one], [zero, zero, three], 1 | 2 | 16),
+            ([one], [one], 0),
+        ]
+        for a, b, flags in vectors:
+            with self.subTest(a=a, b=b):
+                payload = {"buffers": {}, "immediates": {}, "operands": {
+                    "a": {"element": "f32", "lanes": a + [zero] * (4 - len(a))},
+                    "b": {"element": "f32", "lanes": b + [one] * (4 - len(b))},
+                }}
+                code, output, observed = self.call(case, payload)
+                self.assertEqual((code, output.status, output.flags), (0, 0, flags))
+                if flags == 2:
+                    self.assertEqual(observed["return"]["lanes"][0], "0x7f800000")
 
     def test_integer_add_produces_expected_bits_without_a_python_model(self):
         case = self.cases.get("sse2.add.i32x4.default")
@@ -208,8 +271,14 @@ class NativeEncodedExecutionTests(unittest.TestCase):
             }},
         }}
         case = validate_case_definition(data, isa_registry=self.isa, source_path=original.source_path)
+        silent_data = copy.deepcopy(original.data)
+        silent_data["id"] += ".unobserved"
+        silent_data[self.role]["symbol"] += "_unobserved"
+        silent_data["environment"]["observe_fp_exceptions"] = False
+        del silent_data["regressions"]
+        silent = validate_case_definition(silent_data, isa_registry=self.isa, source_path=original.source_path)
         directory = self.directory / "round-modes"
-        generated = generate_native_suite([case], self.role, directory, project_root=ROOT)
+        generated = generate_native_suite([case, silent], self.role, directory, project_root=ROOT)
         with generated.open("a") as stream:
             stream.write("\nint test_set_round(int mode) { return fesetround(mode); }\n"
                          "int test_get_round(void) { return fegetround(); }\n"
@@ -236,6 +305,9 @@ class NativeEncodedExecutionTests(unittest.TestCase):
                     self.assertEqual(observed["return"]["lanes"], bits)
                     self.assertEqual(output.flags & 16, 16, "inexact must be captured before extracting results")
                     self.assertEqual(library.test_get_round(), library.test_downward())
+            code, output, observed = self.call(silent, payload, library=library)
+            self.assertEqual((code, output.status, output.flags), (0, 0, 0))
+            self.assertNotIn("fp_exceptions", observed)
         finally:
             library.test_set_round(saved)
 

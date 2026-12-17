@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 import copy
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator
 
@@ -111,8 +114,10 @@ def _all_records(
     profile: str = "smoke",
 ) -> Iterator[dict[str, JSONValue]]:
     sequence = sequence_start
-    seen: set[str] = set()
     for case in registry:
+        # The case ID is part of every input ID. Only this case's deduplication
+        # state needs to survive while generating its records.
+        seen: set[str] = set()
         target_count = case_record_count(case, count_per_case)
         raw_regressions = case.data.get("regressions", {})
         assert isinstance(raw_regressions, dict)
@@ -152,7 +157,28 @@ def _all_records(
                 found_regression_modes.add(str(environment["rounding"]))
             return record
 
-        for candidate in _candidate_records(case, seed_text=seed_text, profile=profile):
+        candidates = _candidate_records(case, seed_text=seed_text, profile=profile)
+        if (case.id.startswith(("sse2.", "avx."))
+                and case.environment["observe_fp_exceptions"]
+                and any(key.startswith("fp-") for key in raw_regressions)):
+            from .fp_witnesses import witnesses
+
+            prefix = witnesses(case)
+            for key, candidate in prefix.items():
+                if key in raw_regressions:
+                    digest = derive_input_id({"case_id": case.id, **candidate})
+                    if regression_by_input.get(digest) != key:
+                        raise ValidationError(f"{case.id}: changed FP witness {key}")
+            selected = [item for key, item in prefix.items() if key in raw_regressions]
+            # A deliberately shortened smoke sample can request even one vector.
+            # Only defer verified built-in witnesses outside that sample.
+            if profile == "smoke" and target_count < len(selected):
+                raw_regressions = dict(raw_regressions)
+                for item in selected[target_count:]:
+                    digest = derive_input_id({"case_id": case.id, **item})
+                    del raw_regressions[regression_by_input[digest]]
+            candidates = chain(selected, candidates)
+        for candidate in candidates:
             record = materialize(candidate)
             input_id = str(record["input_id"])
             if input_id in seen:
@@ -217,11 +243,11 @@ def _all_records(
 
 
 def _case_record_batch(
-    work: tuple[CaseDefinition, int, str, int, str],
-) -> list[dict[str, JSONValue]]:
+    work: tuple[CaseDefinition, int, str, int, str], path: Path,
+) -> tuple[Path, int]:
     case, count_per_case, seed_text, sequence_start, profile = work
-    return list(
-        _all_records(
+    count, _, _ = write_jsonl(
+        path, _all_records(
             (case,),
             count_per_case=count_per_case,
             seed_text=seed_text,
@@ -229,6 +255,7 @@ def _case_record_batch(
             profile=profile,
         )
     )
+    return path, count
 
 
 def _parallel_records(
@@ -239,32 +266,29 @@ def _parallel_records(
     jobs: int,
     progress: Callable[[int], None] | None,
     profile: str = "smoke",
-) -> list[dict[str, JSONValue]]:
+) -> Iterator[dict[str, JSONValue]]:
     work = []
     sequence_start = 0
     for case in registry:
         work.append((case, count_per_case, seed_text, sequence_start, profile))
         sequence_start += case_record_count(case, count_per_case)
-    ordered: list[list[dict[str, JSONValue]] | None] = [None] * len(work)
+    # Queue at most one file per worker. A slow first case cannot cause
+    # every other case's results to pile up in the coordinator.
+    workers = min(jobs, len(work))
     completed_records = 0
-    with ProcessPoolExecutor(max_workers=min(jobs, len(work))) as executor:
-        pending = {
-            executor.submit(_case_record_batch, batch): index
-            for index, batch in enumerate(work)
-        }
-        for future in as_completed(pending):
-            batch = future.result()
-            ordered[pending[future]] = batch
-            completed_records += len(batch)
-            if progress is not None:
-                progress(completed_records)
-
-    return [
-        record
-        for batch in ordered
-        if batch is not None
-        for record in batch
-    ]
+    with TemporaryDirectory(prefix="equilane-vectors-") as directory, ProcessPoolExecutor(max_workers=workers) as executor:
+        pending = deque()
+        for index in range(len(work) + workers):
+            if index >= workers:
+                path, count = pending.popleft().result()
+                yield from iter_canonical_jsonl(path)
+                path.unlink()
+                completed_records += count
+                if progress is not None:
+                    progress(completed_records)
+            if index < len(work):
+                path = Path(directory) / f"{index}.jsonl"
+                pending.append(executor.submit(_case_record_batch, work[index], path))
 
 
 def _records_with_progress(
@@ -314,9 +338,8 @@ def generate_artifact(
     contracts.mkdir(parents=True, exist_ok=True)
     remove_completion_marker(manifest_path)
     coverage_path.unlink(missing_ok=True)
-    retained: list[dict[str, JSONValue]] | None = None
     if jobs > 1 and len(registry) > 1:
-        retained = _parallel_records(
+        records = _parallel_records(
             registry,
             count_per_case=count,
             seed_text=seed,
@@ -324,19 +347,14 @@ def generate_artifact(
             progress=progress,
             profile=profile,
         )
-        records: Iterator[dict[str, JSONValue]] | list[dict[str, JSONValue]] = retained
     else:
-        serial_records = _all_records(
+        records = _all_records(
             registry, count_per_case=count, seed_text=seed, profile=profile
         )
         if progress is not None:
-            serial_records = _records_with_progress(serial_records, progress)
-        if retain_records:
-            retained = list(serial_records)
-            records = retained
-        else:
-            records = serial_records
-    record_count, byte_length, vectors_sha = write_jsonl(vectors_path, records)
+            records = _records_with_progress(records, progress)
+    retained = tuple(records) if retain_records else None
+    record_count, byte_length, vectors_sha = write_jsonl(vectors_path, retained if retain_records else records)
     expected_count = sum(case_record_count(case, count) for case in registry)
     if record_count != expected_count:
         raise ValidationError("generator did not produce the requested unique inputs")
@@ -380,5 +398,5 @@ def generate_artifact(
         case_sha,
         used,
         manifest,
-        tuple(retained) if retain_records and retained is not None else None,
+        retained,
     )

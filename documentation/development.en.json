@@ -17,7 +17,7 @@
       "blocks": [
         {
           "type": "paragraph",
-          "text": "The native runner for all 254 operations validates each case contract, generates the shared C ABI, and calls the actual C symbol in an isolated Linux worker. It uses Intel results as the reference to check whether the target implementation satisfies the porting contract. A mismatch requires investigation and correction; it does not pass simply because it can be explained as a CPU difference. The ordinary check command uses the existing Python development fixture."
+          "text": "The native runner for all 268 operations validates each case contract, generates the shared C ABI, and calls the actual C symbol in an isolated Linux worker. It uses Intel results as the reference to check whether the target implementation satisfies the porting contract. A mismatch requires investigation and correction; it does not pass simply because it can be explained as a CPU difference. The ordinary check command uses the existing Python development fixture."
         },
         {
           "type": "code",
@@ -100,6 +100,68 @@
         {
           "type": "paragraph",
           "text": "verify-replay resolves relative result paths against the failure bundle. Use absolute paths, as above, when the replay results were saved elsewhere."
+        },
+        {
+          "type": "paragraph",
+          "text": "run-native stores a validated input snapshot on disk and executes bounded batches. If the run cannot publish a complete result, runner-attempt.json records the failure stage and diagnostic code. A signal confined to an isolated worker is recorded on the affected input. CI validates each role's diagnostic. A valid diagnostic still represents a failed run, so the following command returns exit code 4."
+        },
+        {
+          "type": "code",
+          "language": "sh",
+          "text": "equilane validate-artifact --kind attempt --input artifacts/vectors --manifest artifacts/native/arm/runner-attempt.json"
+        }
+      ]
+    },
+    {
+      "id": "ci-smoke-traceability",
+      "level": 2,
+      "title": "CI smoke tests and integrated traceability",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "text": "Native smoke runs on pull requests, pushes to main and manual dispatch. It requests 32 inputs for each of 268 cases. The three setzero cases have one each, yielding 8,483 inputs generated once. The Intel and OpenPOWER Docker jobs consume the same vectors. OpenPOWER runs under QEMU."
+        },
+        {
+          "type": "table",
+          "columns": [
+            "CI artifact",
+            "Extract to"
+          ],
+          "rows": [
+            [
+              "smoke-vectors",
+              "results/vectors/"
+            ],
+            [
+              "smoke-intel",
+              "results/native/intel/"
+            ],
+            [
+              "smoke-openpower",
+              "results/native/openpower/"
+            ],
+            [
+              "smoke-comparison",
+              "results/"
+            ]
+          ]
+        },
+        {
+          "type": "paragraph",
+          "text": "Look in results/canonical/compare-openpower/ for junit.xml and a replay bundle under failures/ for each mismatch. If an Intel regression fails, reference-error.json identifies the input and the comparator withholds the port verdict. CI writes a JUnit error when comparison cannot finish."
+        },
+        {
+          "type": "paragraph",
+          "text": "With both native traces present, CI writes traceability.json for the standard 268 cases and records its SHA-256 in traceability-report.json. Each entry links the Intel Guide, wrapper sources, both builds and measured results. A known_failure describes the recorded inputs, environment and builds. It never waives future failures. The trace makes no assumptions about instruction selection."
+        },
+        {
+          "type": "paragraph",
+          "text": "Use the same source commit and set EQUILANE_CI_URL to the original HTTPS CI run URL. Run the command below to verify the files. Omitting --verify regenerates them from the authenticated vectors and native runs. Local Docker runs retain native-traceability.json per target even without a CI URL."
+        },
+        {
+          "type": "code",
+          "language": "sh",
+          "text": "python3 -m equilane.traceability --directory results --ci-url \"$EQUILANE_CI_URL\" --verify"
         }
       ]
     },
@@ -110,7 +172,7 @@
       "blocks": [
         {
           "type": "paragraph",
-          "text": "The adversarial profile generates inputs that commonly expose mistakes in Intel Intrinsics ports from the 254 existing case contracts. The generator does not calculate an expected return value. It sends identical inputs to the Intel and ported C implementations and compares their observed results."
+          "text": "The adversarial profile generates inputs that commonly expose mistakes in Intel Intrinsics ports from the 268 existing case contracts. The generator does not calculate an expected return value. It sends identical inputs to the Intel and ported C implementations and compares their observed results."
         },
         {
           "type": "code",
@@ -119,7 +181,7 @@
         },
         {
           "type": "paragraph",
-          "text": "The default is 512 inputs per case. However, _mm_set1_epi8 has one 8-bit scalar input, so there are only 256 unique inputs in its allowed environment. That case stops after all 256, giving 253×512 + 256 = 129,792 inputs per target. The generator does not invent nonexistent inputs or count duplicates."
+          "text": "In the 268-case suite, 264 cases get 512 inputs each by default. _mm_set1_epi8 covers all 256 inputs and the three setzero cases have one input each. This gives 135,427 inputs per target."
         },
         {
           "type": "table",
@@ -156,7 +218,7 @@
         },
         {
           "type": "paragraph",
-          "text": "The generator does not change permitted immediates, alignment, or rounding modes. For example, a nearest_even-only case never runs under another rounding mode. Existing profiles such as smoke retain their input ordering and seeds; adversarial adds its own structured inputs and seeded raw-bit inputs."
+          "text": "The generator respects the allowed immediates, alignment and rounding modes. Cases that compare FP flags prioritize regression inputs with fixed Intel expectations. The adversarial profile fills the remaining slots with structured and seeded bit patterns."
         },
         {
           "type": "code",
@@ -173,7 +235,7 @@
         },
         {
           "type": "paragraph",
-          "text": "Adversarial comparisons evaluate every input and save all mismatches and non-comparable results in differences.jsonl. Detailed HTML and individual replay bundles are limited to 128 entries per comparison by default. Full counts are retained. Use compare-results --failure-limit to adjust the individual-file limit."
+          "text": "Adversarial comparisons save all mismatches and non-comparable results in differences.jsonl and generate a replay bundle for every mismatch. The default limit of 128 applies only to HTML details. Use compare-results --failure-limit N to explicitly limit both individual bundles and HTML details. Counts and differences.jsonl still cover all inputs."
         }
       ]
     },
@@ -193,7 +255,7 @@
         },
         {
           "type": "paragraph",
-          "text": "Run all 254 operations with three raw-wrapper inputs on Intel, OpenPOWER, ARM64, and RISC-V64, and compare the three targets with Intel.\nThe output goes to `artifacts/docker/`; a different directory can be passed as the second argument.\nMismatches remain recorded and the comparison after capture returns exit code 1."
+          "text": "Run all 268 operations with three raw-wrapper inputs on Intel, OpenPOWER, ARM64, and RISC-V64, and compare the three targets with Intel.\nThe output goes to `artifacts/docker/`; a different directory can be passed as the second argument.\nMismatches remain recorded and the comparison after capture returns exit code 1."
         },
         {
           "type": "code",
@@ -223,7 +285,7 @@
         {
           "type": "code",
           "language": "json",
-          "text": "{\"case_count\":254,\"record_count\":2032,\"status\":\"pass\"}"
+          "text": "{\"case_count\":268,\"record_count\":2123,\"status\":\"pass\"}"
         },
         {
           "type": "paragraph",
@@ -249,7 +311,7 @@
         {
           "type": "code",
           "language": "text",
-          "text": "Verification metrics\n  cases                                         254\n  trials                                    254,000\n  implementation-path evaluations          508,000\n  lane verdicts                           1,131,000\n  bit positions                          30,016,000\n  match rate                                   100%\n  mismatch                                         0"
+          "text": "Verification metrics\n  cases                                         268\n  trials                                    264,259\n  implementation-path evaluations          528,518\n  lane verdicts                           1,143,106\n  bit positions                          31,137,152"
         },
         {
           "type": "paragraph",
@@ -262,7 +324,7 @@
         {
           "type": "code",
           "language": "text",
-          "text": "Quality metrics\n  valid contracts              254 / 254\n  portable models              254 / 254\n  standard boundary floors     254 / 254\n  architecture bindings      1016 / 1016\n  contract drift                       0"
+          "text": "Quality metrics\n  valid contracts              268 / 268\n  portable models              268 / 268\n  standard boundary floors     268 / 268\n  architecture bindings      1072 / 1072\n  contract drift                       0"
         },
         {
           "type": "paragraph",
@@ -350,7 +412,7 @@
         },
         {
           "type": "paragraph",
-          "text": "254 cases × 1,000 vectors gives 254,000 trials, 508,000 fixture evaluations across both paths, 1,131,000 lane verdicts, and 30,016,000 paired bit positions. The rectangular load chart also shows how much of the deterministic stream, including boundary and special values, was processed."
+          "text": "Requesting 1,000 inputs per case yields 264,259 inputs across 268 cases, including four finite domains. For one target this corresponds to 528,518 fixture evaluations, 1,143,106 lane verdicts and 31,137,152 paired bit positions. The HTML chart shows the range and maximum. Each case card shows its actual input count."
         },
         {
           "type": "paragraph",
@@ -406,7 +468,7 @@
       "blocks": [
         {
           "type": "paragraph",
-          "text": "The top-level [`10_official_suite/`](../10_official_suite) contains all 254 contracts and all 254 operations for each of Intel, OpenPOWER, ARM, and RISC-V."
+          "text": "The top-level [`10_official_suite/`](../10_official_suite) contains all 268 contracts and all 268 operations for each of Intel, OpenPOWER, ARM, and RISC-V."
         },
         {
           "type": "table",
@@ -518,7 +580,7 @@
         },
         {
           "type": "paragraph",
-          "text": "Shared boundary values, random generation, and lane handling are encapsulated. Conversion, comparison, shuffle, and pack operations have similarly sized families; all 254 official cases use this layout."
+          "text": "Shared boundary values, random generation, and lane handling are encapsulated. Conversion, comparison, shuffle, and pack operations have similarly sized families; all 268 official cases use this layout."
         },
         {
           "type": "code",
@@ -568,9 +630,9 @@
       ]
     },
     {
-      "id": "収録している254ケース",
+      "id": "収録している268ケース",
       "level": 2,
-      "title": "The 254 included cases",
+      "title": "The 268 included cases",
       "blocks": [
         {
           "type": "list",
@@ -595,7 +657,7 @@
         },
         {
           "type": "paragraph",
-          "text": "All 254 cases can be checked with portable fixtures, and the official Intel/OpenPOWER/ARM/RISC-V sources include all 254 operations."
+          "text": "All 268 cases can be checked with portable fixtures, and the official Intel/OpenPOWER/ARM/RISC-V sources include all 268 operations."
         }
       ]
     },
@@ -617,7 +679,7 @@
         {
           "type": "code",
           "language": "python",
-          "text": "CASE_YAML = \"\"\"\nschema_version: 1\nid: sse2.add.f64x2.default\ndescription: two-lane IEEE 754 binary64 addition\n\nintel:\n  symbol: intel_mm_add_pd\n  required_isa: [sse2]\n\nopenpower:\n  symbol: power_mm_add_pd\n  required_isa: [power8, vsx]\n\narm:\n  symbol: arm_mm_add_pd\n  required_isa: [neon]\n\nriscv:\n  symbol: riscv_mm_add_pd\n  required_isa: [rvv]\n\nsignature:\n  arguments:\n    - {name: a, type: vector, element: f64, lanes: 2}\n    - {name: b, type: vector, element: f64, lanes: 2}\n  return: {type: vector, element: f64, lanes: 2}\n\ninput_domain: {exclude: []}\ncomparison: {mode: bit_exact}\nenvironment:\n  fp_rounding_modes: [nearest_even]\n  observe_fp_exceptions: false\ntags: []\n\"\"\"\n\nfrom equilane.casepack_families import float_binary_case\n\n\nCASE_ID, MINIMUM_COUNTS, candidates, execute = float_binary_case(\n    \"sse2.add.f64x2.default\", \"f64x2\", \"+\")"
+          "text": "CASE_YAML = \"\"\"\nschema_version: 1\nid: sse2.add.f64x2.default\ndescription: two-lane IEEE 754 binary64 addition\n\nintel:\n  symbol: intel_mm_add_pd\n  required_isa: [sse2]\n\nopenpower:\n  symbol: power_mm_add_pd\n  required_isa: [power8, vsx]\n\narm:\n  symbol: arm_mm_add_pd\n  required_isa: [neon]\n\nriscv:\n  symbol: riscv_mm_add_pd\n  required_isa: [rvv]\n\nsignature:\n  arguments:\n    - {name: a, type: vector, element: f64, lanes: 2}\n    - {name: b, type: vector, element: f64, lanes: 2}\n  return: {type: vector, element: f64, lanes: 2}\n\ninput_domain:\n  exclude: []\n\ncomparison:\n  mode: bit_exact\n\nenvironment:\n  fp_rounding_modes: [nearest_even]\n  observe_fp_exceptions: true\n\nregressions:\n  fp-invalid.v1:\n    input_id: \"d164d8fc92e2aafd32e8120156de4295ef8f9eb7dd5777c7bc611c5e1bbb5c43\"\n    expected_intel:\n      status: ok\n      observed:\n        fp_exceptions: [invalid]\n        return: {\"element\": \"f64\", \"lanes\": [\"0x7ff8000000000001\", \"0x0000000000000000\"]}\n  fp-overflow.v1:\n    input_id: \"1b5c76a9a5ace318d4fce89e3edca2dd5e4c0c3212896246ee4c12de0021f84e\"\n    expected_intel:\n      status: ok\n      observed:\n        fp_exceptions: [overflow, inexact]\n        return: {\"element\": \"f64\", \"lanes\": [\"0x7ff0000000000000\", \"0x0000000000000000\"]}\n  fp-inexact.v1:\n    input_id: \"582d84d018297cb3f9ea05e501bd3f2139bb8763a6b0d23d6e3c5f6acc25fc7c\"\n    expected_intel:\n      status: ok\n      observed:\n        fp_exceptions: [inexact]\n        return: {\"element\": \"f64\", \"lanes\": [\"0x3ff0000000000001\", \"0x0000000000000000\"]}\n\ntags: []\n\"\"\"\n\nfrom equilane.casepack_families import float_binary_case\n\n\nCASE_ID, MINIMUM_COUNTS, candidates, execute = float_binary_case(\"sse2.add.f64x2.default\", \"f64x2\", \"+\")"
         },
         {
           "type": "paragraph",
@@ -744,7 +806,7 @@
         {
           "type": "code",
           "language": "text",
-          "text": "EquiLane/\n├── 10_official_suite/     # 254 cases + 254 operations for each of 4 architectures\n├── src/equilane/             # CLI and artifact handling\n├── adapters/              # native / portable adapters\n├── contracts/             # ISA registry\n├── tests/                 # tests of the framework itself\n└── equilane.toml             # selected suite"
+          "text": "EquiLane/\n├── 10_official_suite/     # 268 cases + 268 operations for each of 4 architectures\n├── src/equilane/             # CLI and artifact handling\n├── adapters/              # native / portable adapters\n├── contracts/             # ISA registry\n├── tests/                 # tests of the framework itself\n└── equilane.toml             # selected suite"
         },
         {
           "type": "paragraph",
@@ -815,6 +877,10 @@
         {
           "type": "paragraph",
           "text": "Development-fixture artifacts require `--allow-development-fixtures`.\nThis option does not turn them into native evidence."
+        },
+        {
+          "type": "paragraph",
+          "text": "Replay checks the ISA definitions used by the bundle against the local registry. Adding an unrelated ISA token is allowed. Changing the meaning of a token used in the bundle prevents execution."
         }
       ]
     },
@@ -834,10 +900,10 @@
           "ordered": false,
           "items": [
             "Docker raw-wrapper verification and shared C ABI run-native are separate execution paths.",
-            "Preflight probes measure CPU features, IEEE controls, four rounding modes, and FP exceptions; build-evidence.json and native-traceability.json are retained.",
+            "Preflight checks CPU features, IEEE controls and all four rounding modes. It sets and reads each of the five exception flags separately and verifies that clearing them yields zero. The adapter checks the rounding and control registers again before every operation. It saves build-evidence.json and native-traceability.json.",
             "Native replay reruns one authenticated input in an isolated worker.",
             "Results captured through QEMU are emulator observations.",
-            "Default official case packs disable FP exception observation. Custom cases observing FP exceptions require regression witnesses according to the specification.",
+            "In the standard SSE/SSE2 suite, 107 arithmetic, comparison, min/max and conversion cases compare FP exception flags independently of the return bits. Each observed case includes fixed Intel regressions. An empty `fp_exceptions` array means that the operation raised no flags. Cases with observation disabled omit this field.",
             "See native-contract.json and retained execution evidence for the verified status of individual features."
           ]
         }

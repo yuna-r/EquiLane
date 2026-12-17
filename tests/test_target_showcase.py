@@ -82,6 +82,27 @@ class TargetShowcaseTests(unittest.TestCase):
         self.assertRegex(html, r'data-status="mismatch"><span>ARM64</span><b>15 / 16 matched</b>')
         self.assertIn('individual case verdicts are not inferred from aggregate results', html)
 
+    def test_finite_domains_show_individual_vector_counts_and_weighted_totals(self):
+        summary = copy.deepcopy(self.summary)
+        summary.update(record_count=27, matched_inputs=27,
+                       case_input_counts={self.cases[0].id: 1, self.cases[1].id: 8})
+        for target in summary['targets'].values():
+            target.update(record_count=9, matched_inputs=9)
+        metrics = collect_verification_metrics(self.cases, summary)
+        self.assertEqual(metrics.implementation_path_evaluations, 9 * 4)
+        self.assertEqual(metrics.lane_verdicts, (2 + 8 * 16) * 3)
+        self.assertEqual(metrics.bit_positions, 9 * 128 * 3)
+        html = self.render(summary=summary)
+        self.assertIn('1–8 VECTORS / CASE', html)
+        self.assertIn('MAX // 8', html)
+        self.assertIn('<span>1 VECTOR</span>', html)
+        self.assertIn('<span>8 VECTORS</span>', html)
+        for invalid in (7, True, -1):
+            with self.subTest(count=invalid):
+                summary['case_input_counts'][self.cases[0].id] = invalid
+                with self.assertRaises(ValueError):
+                    self.render(summary=summary)
+
     def test_target_roles_must_be_unique_and_agree_with_aggregate_identity(self):
         for roles in (('arm', 'arm'), ('arm',), ('openpower', 'arm'), ('intel',), ()):
             with self.subTest(roles=roles), self.assertRaises(ValueError):

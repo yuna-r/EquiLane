@@ -814,6 +814,24 @@ def compare_result_record_set(
         raise ValidationError("unknown comparison target role")
     if jobs < 1:
         raise ValidationError("comparison jobs must be at least 1")
+    if jobs == 1:
+        results: list[ComparisonResult] = []
+        for input_record in input_records:
+            input_id = str(input_record["input_id"])
+            results.append(
+                compare_result_records(
+                    cases.get(str(input_record["case_id"])),
+                    input_record,
+                    intel_records[input_id],
+                    openpower_records[input_id],
+                    validate=False,
+                    target_role=target_role,
+                )
+            )
+            if progress is not None:
+                progress(len(results))
+        return results
+
     work: list[
         tuple[
             CaseDefinition,
@@ -849,24 +867,13 @@ def compare_result_record_set(
     if current:
         work.append((cases.get(current_id), target_role, tuple(current)))
 
-    if jobs == 1 or len(work) <= 1:
-        results: list[ComparisonResult] = []
-        for input_record in input_records:
-            input_id = str(input_record["input_id"])
-            results.append(
-                compare_result_records(
-                    cases.get(str(input_record["case_id"])),
-                    input_record,
-                    intel_records[input_id],
-                    openpower_records[input_id],
-                    validate=False,
-                    target_role=target_role,
-                )
-            )
-            if progress is not None:
-                progress(len(results))
+    if not work:
+        return []
+    if len(work) == 1:
+        results = _comparison_batch(work[0])
+        if progress is not None:
+            progress(len(results))
         return results
-
     ordered: list[list[ComparisonResult] | None] = [None] * len(work)
     completed_records = 0
     with ProcessPoolExecutor(max_workers=min(jobs, len(work))) as executor:

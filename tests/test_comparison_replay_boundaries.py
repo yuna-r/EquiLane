@@ -56,7 +56,9 @@ class ComparisonReplayBoundaries(unittest.TestCase):
         cls.addClassCleanup(cls.template.cleanup)
         cls.template_root = Path(cls.template.name)
         cls.isa = load_isa_registry(PROJECT / "contracts/isa-registry.json")
-        cls.cases = load_case_definitions(PROJECT / "10_official_suite/cases/add-f64x2.py", isa_registry=cls.isa)
+        # Inject runner status errors on non-oracle inputs. A failed Intel
+        # regression intentionally stops comparison before status arbitration.
+        cls.cases = load_case_definitions(PROJECT / "10_official_suite/cases/and-f64x2.py", isa_registry=cls.isa)
         generated = generate_artifact(cases=cls.cases, isa_registry=cls.isa,
                                       output=cls.template_root / "vectors", count_per_case=3)
         inputs = validate_input_artifact(generated.manifest_path, cls.cases, cls.isa)

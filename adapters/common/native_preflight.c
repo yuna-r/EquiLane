@@ -1,6 +1,6 @@
 /* Behavioral and register readback probes, executed in an isolated process. */
 #define _GNU_SOURCE
-#include <fenv.h>
+#include "fp_environment.h"
 #include <float.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,20 +23,7 @@ static uint64_t bits(double value) { uint64_t u; memcpy(&u,&value,8); return u; 
 
 /* Leave the process in IEEE mode. Workers call this before touching inputs. */
 int equilane_ieee_setup(void) {
-    if (fesetenv(FE_DFL_ENV) || fesetround(FE_TONEAREST)) return 0;
-#if defined(__x86_64__)
-    _mm_setcsr(0x1f80);
-#elif defined(__aarch64__)
-    uint64_t control; __asm__ volatile("mrs %0, fpcr" : "=r"(control));
-    control &= ~((UINT64_C(1)<<24)|(UINT64_C(1)<<25)|(UINT64_C(31)<<8));
-    __asm__ volatile("msr fpcr, %0" :: "r"(control));
-#elif defined(__powerpc64__)
-    __asm__ volatile("mtfsb0 29"); /* FPSCR.NI */
-    __vector unsigned int vscr=vec_mfvscr();
-    vscr=vec_and(vscr,(__vector unsigned int){~0x10000u,~0x10000u,~0x10000u,~0x10000u});
-    vec_mtvscr(vscr);
-#endif
-    return feclearexcept(FE_ALL_EXCEPT)==0;
+    return ns_fp_prepare(IOITF_ROUND_NEAREST_EVEN);
 }
 
 int equilane_preflight(char *out, size_t capacity) {
@@ -46,7 +33,16 @@ int equilane_preflight(char *out, size_t capacity) {
 #if defined(__x86_64__)
     unsigned a,b,c,d;
     if (!__get_cpuid(1,&a,&b,&c,&d) || !(d & bit_SSE2)) return 2;
-    isa="[\"sse2\"]"; detector="x86.cpuid.sse2";
+    isa="[\"sse2\"]"; detector="x86.cpuid.xgetbv";
+    if ((c & bit_AVX) && (c & bit_OSXSAVE)) {
+        unsigned low, high;
+        __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+        if ((low & 6U) == 6U) { /* OS saves both XMM and YMM state. */
+            isa="[\"avx\",\"sse2\"]";
+            if (__get_cpuid_count(7,0,&a,&b,&c,&d) && (b & bit_AVX2))
+                isa="[\"avx\",\"avx2\",\"sse2\"]";
+        }
+    }
     unsigned mxcsr=_mm_getcsr(); unsigned short cw;
     __asm__ volatile("fnstcw %0" : "=m"(cw));
     snprintf(control_text,sizeof(control_text),
@@ -68,7 +64,7 @@ int equilane_preflight(char *out, size_t capacity) {
     isa="[\"power8\",\"vsx\"]"; detector="linux.auxv.power8-vsx";
     double fpscr; uint64_t fpscr_bits;
     __asm__ volatile("mffs %0" : "=f"(fpscr)); memcpy(&fpscr_bits,&fpscr,8);
-    __vector unsigned int vscr=vec_mfvscr(); unsigned int lanes[4]; memcpy(lanes,&vscr,16);
+    __vector unsigned short vscr=vec_mfvscr(); unsigned int lanes[4]; memcpy(lanes,&vscr,16);
     unsigned nj=(lanes[0]|lanes[1]|lanes[2]|lanes[3])&0x10000u;
     snprintf(control_text,sizeof(control_text),
       "{\"exception_traps_enabled\":%s,\"fpscr_ni\":%s,\"vscr_nj\":%s}",
@@ -90,9 +86,8 @@ int equilane_preflight(char *out, size_t capacity) {
 #else
     return 2;
 #endif
-    int rounding[]={FE_TONEAREST,FE_TOWARDZERO,FE_UPWARD,FE_DOWNWARD};
     for (int i=0;i<4;i++) {
-        if (fesetround(rounding[i]) || fegetround()!=rounding[i]) return 3;
+        if (!ns_fp_prepare((uint32_t)i)) return 3;
         volatile double one=1.0, half=0x1p-53, sum=one+half;
         uint64_t expected=i==2?UINT64_C(0x3ff0000000000001):UINT64_C(0x3ff0000000000000);
         if (bits(sum)!=expected) return 4;
@@ -100,10 +95,15 @@ int equilane_preflight(char *out, size_t capacity) {
         expected=i==3?UINT64_C(0xbff0000000000001):UINT64_C(0xbff0000000000000);
         if (bits(result)!=expected) return 4;
     }
-    if (fesetround(FE_TONEAREST)) return 3;
+    if (!equilane_ieee_setup()) return 3;
     int flags[]={FE_INVALID,FE_DIVBYZERO,FE_OVERFLOW,FE_UNDERFLOW,FE_INEXACT};
     for (int i=0;i<5;i++) {
-        if (feclearexcept(FE_ALL_EXCEPT)) return 5;
+        /* fesetexcept sets one sticky bit without performing arithmetic.
+         * Real overflow and underflow below also raise inexact. */
+        uint32_t observed, expected = 1U << i;
+        if (!ns_fp_clear()) return 5;
+        if (fesetexcept(flags[i]) || !ns_fp_read(&observed) || observed != expected) return 6;
+        if (!ns_fp_clear()) return 5;
         volatile double zero=0.0,one=1.0,two=2.0,three=3.0,large=DBL_MAX,small=DBL_MIN;
         volatile double result;
         switch(i) {
@@ -114,8 +114,14 @@ int equilane_preflight(char *out, size_t capacity) {
           default: result=two/three; break;
         }
         (void)result;
-        if (!(fetestexcept(FE_ALL_EXCEPT)&flags[i])) return 6;
+        if (i==2 || i==3) expected |= IOITF_FP_INEXACT;
+        if (!ns_fp_read(&observed) || observed != expected) return 6;
+        if (!ns_fp_clear()) return 5;
     }
+    uint32_t combined;
+    if (fesetexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INEXACT)
+        || !ns_fp_read(&combined) || combined != IOITF_FP_ALL) return 6;
+    if (!ns_fp_clear()) return 5;
     if (!equilane_ieee_setup()) return 1;
     int count=snprintf(out,capacity,
       "{\"available_isa\":%s,\"boolean_controls\":%s,\"detector\":\"%s\","

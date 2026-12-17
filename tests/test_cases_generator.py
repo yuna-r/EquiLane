@@ -172,11 +172,16 @@ class CaseAndGeneratorTests(unittest.TestCase):
                 "sse2.div.f64x2.scalar",
                 "sse2.extract.i16x8.imm8",
                 "sse2.insert.i16x8.imm8",
+                "sse2.load.f32x4.aligned",
                 "sse2.load.f32x4.scalar",
+                "sse2.load.f64x2.aligned",
                 "sse2.load.f64x2.scalar",
+                "sse2.load.i32x4.aligned",
                 "sse2.load1.f32x4.broadcast",
                 "sse2.load1.f64x2.broadcast",
+                "sse2.loadh.f32x4.preserve-low",
                 "sse2.loadh.f64x2.preserve-low",
+                "sse2.loadl.f32x4.preserve-high",
                 "sse2.loadl.f64x2.preserve-high",
                 "sse2.loadl.i64x2.zero-high",
                 "sse2.loadr.f32x4.reverse",
@@ -239,6 +244,9 @@ class CaseAndGeneratorTests(unittest.TestCase):
                 "sse2.setr.i16x8.low-high",
                 "sse2.setr.i32x4.low-high",
                 "sse2.setr.i8x16.low-high",
+                "sse2.setzero.f32x4.default",
+                "sse2.setzero.f64x2.default",
+                "sse2.setzero.i32x4.default",
                 "sse2.shuffle.f32x4.imm8",
                 "sse2.shuffle.f64x2.imm8",
                 "sse2.shuffle.i32x4.imm8",
@@ -266,9 +274,15 @@ class CaseAndGeneratorTests(unittest.TestCase):
                 "sse2.srli.i16x8.imm8",
                 "sse2.srli.i32x4.imm8",
                 "sse2.srli.i64x2.imm8",
+                "sse2.store.f32x4.aligned",
                 "sse2.store.f32x4.scalar",
+                "sse2.store.f64x2.aligned",
                 "sse2.store.f64x2.scalar",
+                "sse2.store.i32x4.aligned",
+                "sse2.storeh.f32x4.high",
                 "sse2.storeh.f64x2.high",
+                "sse2.storel.f32x4.low",
+                "sse2.storel.f64x2.low",
                 "sse2.storel.i64x2.low",
                 "sse2.storer.f32x4.reverse",
                 "sse2.storer.f64x2.reverse",
@@ -813,7 +827,8 @@ class CaseAndGeneratorTests(unittest.TestCase):
                 profile="smoke",
                 count_per_case=5,
             )
-            self.assertEqual(first.record_count, 1270)
+            # Three setzero cases admit only the single zero-argument input.
+            self.assertEqual(first.record_count, (len(self.cases) - 3) * 5 + 3)
             self.assertEqual(first.sha256, second.sha256)
             self.assertEqual(first.vectors_path.read_bytes(), second.vectors_path.read_bytes())
             manifest = read_canonical_json(first.manifest_path)
@@ -2367,6 +2382,7 @@ class CaseAndGeneratorTests(unittest.TestCase):
             },
         }
         regression_id = "rounding-toward-zero.v1"
+        data["environment"]["observe_fp_exceptions"] = False
         data["regressions"] = {
             regression_id: {
                 "expected_intel": {

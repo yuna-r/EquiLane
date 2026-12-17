@@ -2,6 +2,18 @@
   "schema_version": 1,
   "tokens": [
     {
+      "architecture": "x86_64",
+      "detector": {"id": "x86.cpuid.xgetbv.avx", "version": 1},
+      "implies": ["sse2"],
+      "token": "avx"
+    },
+    {
+      "architecture": "x86_64",
+      "detector": {"id": "x86.cpuid.xgetbv.avx2", "version": 1},
+      "implies": ["avx"],
+      "token": "avx2"
+    },
+    {
       "architecture": "aarch64",
       "detector": {"id": "linux.auxv.asimd", "version": 1},
       "implies": [],
