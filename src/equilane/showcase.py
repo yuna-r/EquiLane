@@ -13,6 +13,7 @@ from .mascot import mascot_markup
 from .metrics import collect_verification_metrics
 from .intrinsic_guide import intrinsic_for_case
 from .mismatch_details import _intrinsic_markup, lane_diff, render_mismatch_details
+from .records import FP_EXCEPTION_ORDER
 from .targets import TARGETS
 
 
@@ -500,6 +501,33 @@ def _run_reading(summary: Mapping[str, JSONValue], *, native_evidence: bool, cas
       </ul></details></section>'''
 
 
+def _fp_exception_summary(summary: Mapping[str, JSONValue]) -> str:
+    """Present aggregate counts even when the saved detail list was limited."""
+    flags = summary.get("fp_exceptions")
+    if not isinstance(flags, dict):
+        return ""
+    missing, extra = flags.get("missing"), flags.get("extra")
+    if not isinstance(missing, dict) or not isinstance(extra, dict):
+        return ""
+    counts = [flags.get(key) for key in ("compared_inputs", "mismatched_inputs", "flags_only_inputs")]
+    if not all(type(n) is int and n >= 0 for n in counts):
+        return ""
+    compared, different, only = counts
+    rows = []
+    for flag in FP_EXCEPTION_ORDER:
+        left, right = missing.get(flag), extra.get(flag)
+        if not all(type(n) is int and n >= 0 for n in (left, right)):
+            return ""
+        style = ' class="changed"' if left or right else ""
+        rows.append(f'<tr{style}><th scope="row"><code>{flag}</code></th><td>{left:,}</td><td>{right:,}</td></tr>')
+    return f"""<section class="native-comparison" id="fp-exceptions">
+      <h2>浮動小数点例外の比較</h2>
+      <p>比較した入力 <b>{compared:,}</b> ／ 例外が異なる入力 <b>{different:,}</b> ／ 例外のみ異なる入力 <b>{only:,}</b></p>
+      <div class="finding-table"><table><thead><tr>
+        <th>例外の種類</th><th>移植先で不足</th><th>移植先で追加</th>
+      </tr></thead><tbody>{"".join(rows)}</tbody></table></div></section>"""
+
+
 def _native_result_details(summary: Mapping[str, JSONValue], *, native_evidence: bool) -> str:
     rows = summary.get("native_findings")
     rows = rows if native_evidence and isinstance(rows, list) else []
@@ -896,6 +924,8 @@ def render_showcase_html(
     </header>
 
     {run_reading}
+
+    {_fp_exception_summary(summary)}
 
     {native_details}
 

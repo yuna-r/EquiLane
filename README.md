@@ -29,7 +29,7 @@ SVMLを除くSSEには未登録78名称、SSE2には未登録46名称があり�
 Intelと両方で実行できた17,540入力の戻り値をbyte単位で比較し、ARM64で1,008件、
 OpenPOWERで981件、RISC-V64で1,735件のraw差分を記録しました。
 近似reciprocal/rsqrtの許容誤差や、castの未定義上位bitについては、各APIの仕様に沿った評価が残っています。
-FP例外flagsは診断情報として別に記録しています。実行完了と仕様適合の判定は区別して確認してください。
+この保存版では浮動小数点例外を診断情報として記録しました。現在の拡張比較では例外も判定に含めます。
 
 [ブラウザで読む実行レポート](https://yuna-r.github.io/EquiLane/extended/) · [English](https://yuna-r.github.io/EquiLane/extended/index.en.html)
 
@@ -38,8 +38,41 @@ HTML上で関数を検索し、入力・Intel・移植先の戻り値を確認�
 
 Docker VMM切り替え後の同じUbuntu環境でもAVX-512は公開されず、直接実行するとSIGILLになりました。`QEMU_CPU=max`でも同じで、現在のx86エミュレーションの制限です。[診断記録](documentation/intel-cpu-diagnosis.json)に測定値を保存しています。
 
-Guide全7,126名称の対応は未完了です。masked・FP16・AMXを含むその他の開発は一時停止を維持しています。
-[チェックポイントの状態](documentation/pause-status.json)に完了範囲と残作業を記録しています。
+## 拡張スイートと浮動小数点例外
+
+`extended-compare` と `extended-report` は、両側が `ok` の入力ごとに戻り値の全バイトと
+5種類の例外（無効演算・ゼロ除算・オーバーフロー・アンダーフロー・不正確）を照合します。
+例外だけが異なっても不一致です。戻り値と例外が両方異なる入力も1件と数えます。
+
+上の保存版と同じ観測記録を再集計したところ、各移植先で比較可能な17,540入力の内訳は次のとおりでした。
+これは既存の結果の再判定です。新しい入力生成では、AVXの非マスク除算に例外別・例外なし・複合例外の入力も加わります。
+
+| 移植先 | 戻り値の差 | 例外のみの差 | 不一致の合計 |
+|---|---:|---:|---:|
+| ARM64 | 1,008 | 560 | 1,568 |
+| OpenPOWER | 981 | 561 | 1,542 |
+| RISC-V64 | 1,735 | 435 | 2,170 |
+
+拡張スイートは標準の `all` とは別に実行します。既存結果を保持するため、毎回新しい出力先を指定してください。
+
+```sh
+./docker/run.sh masked artifacts/masked
+./docker/run.sh fp16 artifacts/fp16
+./docker/run.sh amx artifacts/amx
+EQUILANE_EXTENDED_COUNT=8 ./docker/extended.sh artifacts/avx-fp \
+  --name _mm256_div_ps --name _mm256_div_pd --name _mm256_ceil_ps
+```
+
+- **masked 233候補 / FP16 117候補** は既定で各32入力です。無効レーンのマージ元またはゼロとの一致、全レーン無効時の例外の有無を個別に検査します。Intel側でAVX-512が使えない場合も、移植先3環境の相互比較を別に表示します。
+- **AMX 27操作** は各環境のCとPythonで設定・タイル・メモリを比べ、さらに4環境のCの結果を照合します。Intel AMX実命令は未検証です。
+- **レポート** は出力先の `index.html`（日本語）と `index.en.html`（英語）です。SIMDの移植先を選ぶと関数を検索できます。例外の差の件数を開くと最初の入力とフラグが表示されます。
+- **再集計** には `equilane extended-report --input artifacts/masked` または `equilane amx-report --input artifacts/amx` を使います。元の入力・実行結果・ビルド証跡を検証してからレポートを更新します。
+- **終了コード** は一致が0、不一致が1、比較不能や証跡不足が2です。AMXの0はポータブル実装の一致を表します。
+
+SIMDの `compare-<role>/summary.json` には `return_mismatched_inputs` と `fp_exceptions` があり、
+`flags_only_inputs` が例外だけの差、`missing` と `extra` がIntelに対する例外の過不足です。
+各入力の差は `differences.jsonl` に残ります。Guide全7,126名称の対応は未完了です。
+[以前のチェックポイント](documentation/pause-status.json)は当時の記録として残しています。
 
 ## まず4環境で比較する
 

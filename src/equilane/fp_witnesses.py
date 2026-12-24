@@ -9,6 +9,32 @@ from .cases import CaseDefinition
 from .development import scalar, vector
 
 
+def division_operands(width: int) -> dict[str, tuple[int, int]]:
+    """Low-lane witnesses shared by the official and extended packed divisions."""
+    one, two, three, half, largest = {
+        32: (0x3F800000, 0x40000000, 0x40400000, 0x3F000000, 0x7F7FFFFF),
+        64: (0x3FF0000000000000, 0x4000000000000000, 0x4008000000000000,
+             0x3FE0000000000000, 0x7FEFFFFFFFFFFFFF),
+    }[width]
+    return {"divide-by-zero": (one, 0), "invalid": (0, 0),
+            "overflow": (largest, half), "underflow": (1, two),
+            "inexact": (one, three), "exact": (one, one)}
+
+
+def packed_division_inputs(width: int, lanes: int):
+    """Other lanes compute 0/1. The last vector combines all five sticky flags."""
+    operands = division_operands(width)
+    one = operands["exact"][0]
+    combined = ("invalid", "divide-by-zero", "overflow", "underflow")
+    if lanes < len(combined):
+        raise ValueError("packed division requires at least four lanes")
+    vectors = [[pair] for pair in operands.values()]
+    vectors.append([operands[name] for name in combined])
+    for active in vectors:
+        padded = active + [(0, one)] * (lanes - len(active))
+        yield b"".join(bits.to_bytes(width // 8, "little") for vector in zip(*padded) for bits in vector)
+
+
 def witnesses(case: CaseDefinition) -> dict[str, dict]:
     """Use one active lane. Extra divisor lanes are 1 to avoid accidental 0/0."""
     op = case.id.split(".")[1]
@@ -18,7 +44,6 @@ def witnesses(case: CaseDefinition) -> dict[str, dict]:
     binary32 = source == "f32"
     one = 0x3F800000 if binary32 else 0x3FF0000000000000
     two = 0x40000000 if binary32 else 0x4000000000000000
-    three = 0x40400000 if binary32 else 0x4008000000000000
     inf = 0x7F800000 if binary32 else 0x7FF0000000000000
     sign = 1 << (31 if binary32 else 63)
     half = 0x3F000000 if binary32 else 0x3FE0000000000000
@@ -38,9 +63,7 @@ def witnesses(case: CaseDefinition) -> dict[str, dict]:
                   "underflow": (1, half),
                   "inexact": (one + 1, one + 1)}
     elif op == "div":
-        values = {"divide-by-zero": (one, 0), "invalid": (0, 0),
-                  "overflow": (largest, half), "underflow": (1, two),
-                  "inexact": (one, three), "exact": (one, one)}
+        values = division_operands(32 if binary32 else 64)
     elif op == "sqrt":
         values = {"invalid": (sign | one,), "inexact": (two,)}
     elif op.startswith(("cmp", "comi")) or op in ("max", "min"):

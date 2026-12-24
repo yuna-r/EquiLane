@@ -53,6 +53,23 @@ class SoftFloatTests(unittest.TestCase):
         self.assertEqual(self.call(0,0x3c00,0x1000,rounding=2),(0x3c01,16))
         self.assertEqual(self.call(0,0x3c00,0x1000,rounding=3),(0x3c00,16))
 
+    def test_conversions_and_arithmetic_isolate_caller_controls(self):
+        controls = [ctypes.c_uint8.in_dll(self.lib, "softfloat_" + key)
+                    for key in ("roundingMode", "detectTininess", "exceptionFlags")]
+        saved = [control.value for control in controls]
+        try:
+            for control, value in zip(controls, (3, 0, 4)):
+                control.value = value
+            # A signaling NaN raises invalid internally. Halfway conversion
+            # must round to even despite the caller's upward rounding mode.
+            self.assertEqual(self.lib.equilane_half_to_single(0x7c01), 0x7fc02000)
+            self.assertEqual(self.lib.equilane_single_to_half(0x3f801000), 0x3c00)
+            self.assertEqual(self.call(2, 0x401, 0x3bfe), (0x400, 16))
+            self.assertEqual([control.value for control in controls], [3, 0, 4])
+        finally:
+            for control, value in zip(controls, saved):
+                control.value = value
+
 
 class SoftFloatProvenanceTests(unittest.TestCase):
     def test_vendor_source_matches_its_manifest(self):

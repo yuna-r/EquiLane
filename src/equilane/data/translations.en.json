@@ -3,6 +3,13 @@
   "source_language": "ja",
   "target_language": "en",
   "phrases": {
+    "浮動小数点例外の比較": "Floating-point exception comparison",
+    "比較した入力": "Inputs compared",
+    "例外が異なる入力": "Inputs with different flags",
+    "例外のみ異なる入力": "Inputs differing only in flags",
+    "例外の種類": "Exception",
+    "移植先で不足": "Missing on port",
+    "移植先で追加": "Extra on port",
     "いつでも": "Any time",
     "から": " from ",
     "からケースを探す": "Search cases by",

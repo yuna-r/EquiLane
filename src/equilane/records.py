@@ -43,6 +43,13 @@ STATUS_STAGE = {
 FP_EXCEPTION_ORDER = ["invalid", "divide-by-zero", "overflow", "underflow", "inexact"]
 
 
+def decode_fp_exceptions(bits: int) -> list[str]:
+    """Decode the five exception bits shared by the native and extended ABIs."""
+    if type(bits) is not int or not 0 <= bits < 1 << len(FP_EXCEPTION_ORDER):
+        raise ValueError("unknown ABI FP exception bit")
+    return [name for index, name in enumerate(FP_EXCEPTION_ORDER) if bits & (1 << index)]
+
+
 def require_sha256(value: Any, location: str) -> str:
     text = require_string(value, location)
     if not SHA256_PATTERN.fullmatch(text):

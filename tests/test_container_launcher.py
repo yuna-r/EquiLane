@@ -33,6 +33,10 @@ elif args[0] == "run":
     directory = pathlib.Path(mount.split("src=",1)[1].split(",dst=",1)[0])
     if "capture" in args and os.environ.get("FAIL_CAPTURE") == args[args.index("--target")+1]: sys.exit(125)
     if "compare" in args: sys.exit(int(os.environ.get("COMPARE_CODE", "0")))
+    if "extended-run" in args and os.environ.get("FAIL_EXTENDED") == args[args.index("--role")+1]:
+        sys.exit(125)
+    if "extended-report" in args or "amx-report" in args:
+        sys.exit(int(os.environ.get("EXTENSION_CODE", "0")))
     if "generate-vectors" in args and os.environ.get("FAIL_GENERATE"): sys.exit(2)
     if "--compat" in args and os.environ.get("FAIL_COMPAT") == args[args.index("--role")+1]: sys.exit(2)
     if "compare-results" in args:
@@ -67,6 +71,47 @@ class ContainerLauncherTests(unittest.TestCase):
         completed = subprocess.run([str(ROOT / "docker/run.sh"), action, str(directory / "results")],
                                    env=environment, capture_output=True, text=True, timeout=10)
         return completed, [json.loads(row) for row in calls.read_text().splitlines()]
+
+    def test_extensions_execute_four_roles_and_aggregate_on_host(self):
+        for action, catalog in (("masked", "simde-masked"), ("fp16", "softfloat-fp16"), ("amx", None)):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as temporary:
+                completed, calls = self._run(Path(temporary), action, EQUILANE_EXTENDED_COUNT="7",
+                                             EQUILANE_JOBS="3", EXTENSION_CODE="1")
+                self.assertEqual(completed.returncode, 1, completed.stderr)
+                runs = [cmd for cmd in calls if cmd[0] == "run"]
+                if catalog:
+                    self.assertIn("extended-generate", runs[0])
+                    self.assertIn(f"/workspace/contracts/{catalog}.json", runs[0])
+                    self.assertEqual(runs[0][-2:], ["--count-per-case", "7"])
+                    self.assertIn("extended-report", runs[-1])
+                else:
+                    self.assertIn("amx-report", runs[-1])
+                    self.assertFalse(any("extended-generate" in cmd for cmd in runs))
+                self.assertIn("linux/arm64", runs[-1])
+                workers = [cmd for cmd in runs if "extended-run" in cmd or "amx-check" in cmd]
+                self.assertEqual(len(workers), 4)
+                for role, platform in (("arm", "arm64"), ("intel", "amd64"), ("openpower", "ppc64le"), ("riscv", "riscv64")):
+                    cmd = next(cmd for cmd in workers if f"/results/native/{role}" in cmd)
+                    self.assertIn(f"linux/{platform}", cmd)
+                    self.assertIn("EQUILANE_EXECUTION_MODE=" + ("docker-native" if role == "arm" else "docker-emulated"), cmd)
+                    if catalog:
+                        self.assertEqual(cmd[cmd.index("--role") + 1], role)
+                        self.assertIn("/results/vectors", cmd)
+                    else:
+                        self.assertEqual(cmd[-2:], ["--jobs", "3"])
+
+    def test_extension_failures_are_retained_and_existing_results_are_preserved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            completed, calls = self._run(directory, "masked", FAIL_EXTENDED="intel", EXTENSION_CODE="1")
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("extended-report", calls[-1])
+            result = directory / "results" / "pipeline-summary.json"
+            result.write_text("previous observations")
+            completed, calls = self._run(directory, "masked")
+            self.assertEqual(completed.returncode, 2)
+            self.assertEqual(calls, [])
+            self.assertEqual(result.read_text(), "previous observations")
 
     def test_build_failure_invalidates_previous_success_before_docker_runs(self):
         with tempfile.TemporaryDirectory() as temporary:

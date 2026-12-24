@@ -8,16 +8,16 @@ substituted for a hardware reference.
 from __future__ import annotations
 
 import ctypes
-import hashlib
-import json
+import os
 import platform
 from pathlib import Path
 import re
 import subprocess
-import sys
 import time
 from uuid import uuid4
 
+from .canonical import atomic_write, dump_bytes, remove_completion_marker, sha256_bytes, sha256_file, write_jsonl
+from .errors import EquiLaneError
 from .softfloat import ROOT, VENDOR, build_softfloat
 
 KINDS = ("loadconfig", "storeconfig", "release", "load", "store", "zero",
@@ -417,71 +417,96 @@ def check_inputs():
             "memory": {"bytes": "0x" + memory.hex()}, "untouched": {"bytes": "0x001122ff"}}}
 
 
+def source_hashes():
+    paths = (ROOT / "src/equilane/amx.py", ROOT / "src/equilane/softfloat.py",
+             ROOT / "adapters/amx/amx.c", ROOT / "adapters/amx/amx.h",
+             ROOT / "adapters/amx/contract.json", VENDOR / "provenance.json")
+    return {str(path.relative_to(ROOT)): sha256_file(path) for path in paths}
+
+
+def check_records():
+    """Identify the same explicit inputs on every host and at report time."""
+    for name, payload in check_inputs():
+        identity = {"intrinsic": name, "input": payload}
+        yield {"input_id": sha256_bytes(dump_bytes(identity)), **identity}
+
+
+def _check_result(record, library):
+    name, payload = record["intrinsic"], record["input"]
+    expected = execute_python(name, payload)
+    start = time.perf_counter_ns()
+    actual = execute_c(name, payload, library)
+    duration = time.perf_counter_ns() - start
+    return {"input_id": record["input_id"], "intrinsic": name, "duration_ns": duration,
+            "portable_c": actual, "python": expected, "intel_native": {"status": "unsupported"},
+            "matches_python_model": actual == expected}
+
+
+def check_summary(results):
+    """Derive coverage from observed state and buffers, independently of the saved verdict."""
+    coverage, mismatches = [], []
+    for row in results:
+        equal = row["portable_c"] == row["python"]
+        coverage.append({"intrinsic": row["intrinsic"], "portable_check": "pass" if equal else "mismatch",
+                         "intel_native": "unsupported"})
+        if not equal:
+            mismatches.append({"intrinsic": row["intrinsic"], "input_id": row["input_id"]})
+    return {"checks": len(coverage), "operation_coverage": coverage, "mismatches": mismatches,
+            "status": "mismatch" if mismatches else "pass", "exit_code": int(bool(mismatches))}
+
+
 def run_check(output, *, compiler="clang", jobs=2):
     """Persist portable Python/C parity and separate unsupported Intel results."""
     output = Path(output).resolve()
-    output.mkdir(parents=True, exist_ok=True)
     summary_path = output / "summary.json"
-    summary_path.unlink(missing_ok=True)
-    report = {"schema_version": 1, "artifact_type": "equilane.amx-check", "status": "error",
+    remove_completion_marker(summary_path)
+    report = {"schema_version": 1, "artifact_type": "equilane.amx-check", "status": "error", "exit_code": 2,
               "comparison_scope": "portable Python/C implementation parity",
               "intel_native": {"status": "unsupported", "used_as_reference": False},
               "physical_hardware_conformance": False, "operations": len(OPERATIONS),
               "execution_environment": {"system": platform.system(), "machine": platform.machine(),
-                                        "python": platform.python_version()},
+                                        "python": platform.python_version(),
+                                        "mode": os.environ.get("EQUILANE_EXECUTION_MODE", "native-local"),
+                                        "host_architecture": os.environ.get("EQUILANE_HOST_ARCH"),
+                                        "docker_image_id": os.environ.get("EQUILANE_IMAGE_ID"),
+                                        "qemu_cpu": os.environ.get("QEMU_CPU")},
               "checks": 0, "mismatches": [], "operation_coverage": []}
     try:
-        build_directory = output / "build" / uuid4().hex
-        library = build_amx(build_directory, compiler=compiler, jobs=jobs)
+        library = build_amx(output / "build" / uuid4().hex, compiler=compiler, jobs=jobs)
         loaded = ctypes.CDLL(str(library))
-        inputs_path, results_path = output / "inputs.jsonl", output / "results.jsonl"
-        with inputs_path.open("w") as inputs, results_path.open("w") as results:
-            for name, payload in check_inputs():
-                identity = {"intrinsic": name, "input": payload}
-                encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"))
-                input_id = hashlib.sha256(encoded.encode()).hexdigest()
-                inputs.write(json.dumps({"input_id": input_id, **identity}, sort_keys=True) + "\n")
-                expected = execute_python(name, payload)
-                start = time.perf_counter_ns()
-                actual = execute_c(name, payload, loaded)
-                duration = time.perf_counter_ns() - start
-                equal = actual == expected
-                record = {"input_id": input_id, "intrinsic": name, "duration_ns": duration,
-                          "portable_c": actual, "python": expected,
-                          "intel_native": {"status": "unsupported"}, "matches_python_model": equal}
-                results.write(json.dumps(record, sort_keys=True) + "\n")
-                report["checks"] += 1
-                report["operation_coverage"].append({"intrinsic": name, "portable_check": "pass" if equal else "mismatch",
-                                                       "intel_native": "unsupported"})
-                if not equal:
-                    report["mismatches"].append({"intrinsic": name, "input_id": input_id})
-        report["status"] = "pass" if not report["mismatches"] else "mismatch"
-        report["files"] = {"inputs": inputs_path.name, "results": results_path.name,
+        inputs = list(check_records())
+        results = [_check_result(record, loaded) for record in inputs]
+        _, _, report["inputs_sha256"] = write_jsonl(output / "inputs.jsonl", inputs)
+        _, _, report["results_sha256"] = write_jsonl(output / "results.jsonl", results)
+        report["files"] = {"inputs": "inputs.jsonl", "results": "results.jsonl",
                            "library": str(library.relative_to(output))}
-        report["source_sha256"] = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
-                                   for path in (ROOT / "src/equilane/amx.py", ROOT / "adapters/amx/amx.c",
-                                                ROOT / "adapters/amx/amx.h", ROOT / "adapters/amx/contract.json",
-                                                VENDOR / "provenance.json")}
-        report["library_sha256"] = hashlib.sha256(library.read_bytes()).hexdigest()
-    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+        report["source_sha256"] = source_hashes()
+        report["library_sha256"] = sha256_file(library)
+        report.update(check_summary(results))
+    except (EquiLaneError, OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"
-    temporary = summary_path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
-    temporary.replace(summary_path)
+    atomic_write(summary_path, dump_bytes(report, newline=True))
     return report
 
 
-def main(argv=None):
-    import argparse
-    parser = argparse.ArgumentParser(description="Check portable AMX state semantics without substituting an Intel reference")
-    parser.add_argument("command", choices=("check",))
+def add_check_arguments(parser, jobs_type=int):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compiler", default="clang")
-    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--jobs", type=jobs_type, default=2)
+
+
+def main(argv=None):
+    """Keep the original python -m equilane.amx check entry point."""
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Check portable AMX state semantics")
+    parser.add_argument("command", choices=("check",))
+    add_check_arguments(parser)
     args = parser.parse_args(argv)
     report = run_check(args.output, compiler=args.compiler, jobs=args.jobs)
     print(json.dumps(report, sort_keys=True))
-    return 0 if report["status"] == "pass" else 1
+    return report["exit_code"]
 
 
 if __name__ == "__main__":

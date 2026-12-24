@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import ctypes
-from html import escape
 from importlib import import_module
 import json
 import math
@@ -21,9 +20,9 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any
 
 from .canonical import atomic_write, dump_bytes, loads, sha256_bytes, sha256_file, write_jsonl
+from .extended_masks import PackedMask
 from .simde_codegen import VENDOR
 
 
@@ -32,9 +31,6 @@ ROLES = {"intel": {"x86_64", "amd64"}, "arm": {"aarch64", "arm64"},
 RESULT_STATUSES = {"ok", "unknown_operation", "invalid_buffer", "unsupported_cpu", "fp_environment_error",
                    "compile_error", "runtime_error", "signal", "timeout"}
 ABI_STATUSES = {0: "ok", 1: "unknown_operation", 2: "invalid_buffer", 3: "unsupported_cpu", 4: "fp_environment_error"}
-_SCOPE = ("Separate SIMDe pure-value backend. Exact return bytes are compared with actual Intel intrinsics "
-          "only when both executions succeed. Floating-point flags are recorded as diagnostics. "
-          "Catalog membership, compilation, and unsupported CPU features are not proof of conformance.")
 _HEX = re.compile(r"0x(?:[0-9a-f]{2})*\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _BACKENDS = {
@@ -53,9 +49,13 @@ def _backend(catalog):
 
 def _scope(catalog):
     backend, _module = _backend(catalog)
-    return (f"Separate {backend} backend. Exact return bytes are compared with actual Intel intrinsics "
-            "only when both executions succeed. Floating-point flags are recorded as diagnostics. "
-            "Catalog membership, compilation, and unsupported CPU features are not proof of conformance.")
+    return _comparison_scope(backend)
+
+
+def _comparison_scope(backend):
+    return (f"Separate {backend} backend. Compare exact return bytes and five floating-point exception flags "
+            "against actual Intel intrinsics only when both executions succeed. "
+            "Unsupported CPU features leave the corresponding inputs unverified.")
 
 
 def _generated_source(catalog, names, *, role):
@@ -151,7 +151,7 @@ def _verified_input(value):
         raise ValueError("not a completed extended input artifact")
     root = path.parent
     catalog_file = _fixed(root, "catalog.json")
-    if sha256_file(catalog_file) != manifest["catalog"]["sha256"]:
+    if manifest["catalog"].get("file") != "catalog.json" or sha256_file(catalog_file) != manifest["catalog"]["sha256"]:
         raise ValueError("extended catalog file hash changed")
     catalog = _load(catalog_file)
     identity = _catalog_identity(catalog)
@@ -218,7 +218,15 @@ def _inputs(record, count, seed):
         yield "boundary", b""
         return
     seen = set()
-    candidates = [("boundary", bytes([value]) * size) for value in (0, 255, 85, 170)]
+    mask = PackedMask.from_record(record)
+    candidates = [("boundary", raw) for raw in mask.witnesses(record)] if mask else []
+    if re.fullmatch(r"_mm(256|512)_div_p[sd]", record["name"]):
+        from .fp_witnesses import packed_division_inputs
+
+        width = 32 if record["name"].endswith("_ps") else 64
+        lanes = record["output_byte_length"] * 8 // width
+        candidates.extend(("boundary", raw) for raw in packed_division_inputs(width, lanes))
+    candidates.extend(("boundary", bytes([value]) * size) for value in (0, 255, 85, 170))
     for rotation in range(24):
         buffer = bytearray(size)
         for argument_index, argument in enumerate(record["arguments"]):
@@ -437,7 +445,12 @@ def run_extended_native(input_manifest, output, *, role, compiler="clang", timeo
     groups = defaultdict(list)
     for name in inputs["names"]:
         record = indexed[name]
-        groups[(tuple(record["intel_target_features"]), record.get("simde_header", "portable"))].append(name)
+        # Masked and FP16 functions carry individual target attributes and
+        # guards. Batch them together without recompiling each header family.
+        key = ()
+        if inputs["backend"] == "simde-pure-value":
+            key = (tuple(record["intel_target_features"]), record["simde_header"])
+        groups[key].append(name)
     attempts, compiled = [], {}
     for names in groups.values():
         for start in range(0, len(names), 64):
@@ -466,7 +479,11 @@ def run_extended_native(input_manifest, output, *, role, compiler="clang", timeo
                 "status": status, "backend": "intel-intrinsics" if role == "intel" else inputs["backend"],
                 "implementation_backend": inputs["backend"], "scope": _scope(catalog), "runner": role, "physical_hardware_evidence": False,
                 "execution_environment": {"system": platform.system(), "machine": platform.machine(),
-                                          "kind": "linux_process_observation"},
+                                          "kind": "linux_process_observation",
+                                          "mode": os.environ.get("EQUILANE_EXECUTION_MODE", "native-local"),
+                                          "host_architecture": os.environ.get("EQUILANE_HOST_ARCH"),
+                                          "image_id": os.environ.get("EQUILANE_IMAGE_ID"),
+                                          "qemu_cpu": os.environ.get("QEMU_CPU") or None},
                 "input_manifest_sha256": sha256_file(input_path), "input_sha256": inputs["inputs"]["sha256"],
                 "source_identity": inputs["source_identity"], "names": inputs["names"],
                 "catalog": inputs["catalog"], "build_evidence": {"file": "build-evidence.json", "sha256": sha256_file(directory / "build-evidence.json")},
@@ -492,19 +509,25 @@ def _verified_result(value):
             or (role != "intel" and manifest.get("backend") not in allowed_backends)):
         raise ValueError("extended result backend or role is invalid")
     root = path.parent
-    input_path, input_manifest, _input_catalog, input_groups = _verified_input(root / "inputs.manifest.json")
+    environment = manifest.get("execution_environment")
+    if (not isinstance(environment, dict) or environment.get("system") != "Linux"
+            or environment.get("machine") not in ROLES[role]
+            or not isinstance(environment.get("mode", "native-local"), str)):
+        raise ValueError("extended execution environment differs from role")
+    input_path, input_manifest, catalog, input_groups = _verified_input(root / "inputs.manifest.json")
     manifest.setdefault("implementation_backend", input_manifest["backend"])
     if (sha256_file(input_path) != manifest["input_manifest_sha256"]
             or input_manifest["inputs"]["sha256"] != manifest["input_sha256"]
             or input_manifest["names"] != manifest["names"]
-            or manifest.get("implementation_backend") != input_manifest["backend"]):
+            or manifest.get("implementation_backend") != input_manifest["backend"]
+            or (role != "intel" and manifest["backend"] != input_manifest["backend"])):
         raise ValueError("extended result input evidence changed")
     input_rows = {row["input_id"]: row for group in input_groups.values() for row in group}
-    catalog_file = _fixed(root, "catalog.json")
-    if sha256_file(catalog_file) != manifest["catalog"]["sha256"]:
+    selected = set(input_groups)
+    # The result and its copied input manifest share the same validated catalog.
+    if input_manifest["catalog"] != manifest["catalog"]:
         raise ValueError("extended result catalog hash changed")
-    catalog = _load(catalog_file)
-    if _catalog_identity(catalog) != manifest["source_identity"]:
+    if input_manifest["source_identity"] != manifest["source_identity"]:
         raise ValueError("extended result source identity changed")
     evidence = manifest["build_evidence"]
     if evidence.get("file") != "build-evidence.json" or sha256_file(root / evidence["file"]) != evidence["sha256"]:
@@ -556,7 +579,7 @@ def _verified_result(value):
     for row in _stream(stream):
         expected = {"schema_version", "name", "ordinal", "runner", "build_unit", "input_id", "input", "rounding", "status", "duration_ns"}
         expected |= {"output", "fp_flags"} if row.get("status") == "ok" else {"error_code"}
-        if set(row) != expected or row["schema_version"] != 1 or row["runner"] != role or row["name"] not in manifest["names"]:
+        if set(row) != expected or row["schema_version"] != 1 or row["runner"] != role or row["name"] not in selected:
             raise ValueError("invalid extended result fields")
         record = records[row["name"]]
         if row["ordinal"] != record["ordinal"] or row["status"] not in RESULT_STATUSES or row["input_id"] in seen:
@@ -594,36 +617,69 @@ def _verified_result(value):
 
 
 def compare_extended_artifacts(intel_manifest, target_manifest, output):
-    intel_path, intel, left = _verified_result(intel_manifest)
-    target_path, target, right = _verified_result(target_manifest)
+    return compare_verified(_verified_result(intel_manifest), _verified_result(target_manifest), _fresh(output))
+
+
+def compare_verified(reference, candidate, directory):
+    """Compare two already validated snapshots. The four-role report shares the Intel snapshot."""
+    from .comparison import ExceptionCounts
+    from .records import decode_fp_exceptions
+    from .extended_html import comparison_html
+
+    intel_path, intel, left = reference
+    target_path, target, right = candidate
     if intel["runner"] != "intel" or target["runner"] == "intel":
         raise ValueError("extended comparison requires an actual Intel reference and a portable target")
     for key in ("input_manifest_sha256", "input_sha256", "source_identity", "names", "implementation_backend"):
         if intel[key] != target[key]:
             raise ValueError("extended comparison inputs or sources differ")
-    if [row["input_id"] for row in left] != [row["input_id"] for row in right]:
+    if len(left) != len(right) or any(a["input_id"] != b["input_id"] for a, b in zip(left, right)):
         raise ValueError("extended result input ordering differs")
-    directory = _fresh(output)
     counts, cases = Counter(), defaultdict(Counter)
+    flags = ExceptionCounts()
+    examples = {}
+
     def differences():
         for expected, actual in zip(left, right):
             if expected["name"] != actual["name"]:
                 raise ValueError("extended result operation identity differs")
+            case = cases[expected["name"]]
+            detail = {}
             if expected["status"] != "ok" or actual["status"] != "ok":
                 outcome = "not_comparable"
             else:
-                outcome = "match" if expected["output"] == actual["output"] else "mismatch"
+                different = expected["output"] != actual["output"]
+                delta = flags.observe_flags(decode_fp_exceptions(expected["fp_flags"]),
+                                            decode_fp_exceptions(actual["fp_flags"]),
+                                            other_difference=different)
+                if different:
+                    counts["return_bytes"] += 1
+                    case["return_bytes"] += 1
+                if delta:
+                    if expected["name"] not in examples:
+                        examples[expected["name"]] = {
+                            "input_id": expected["input_id"], "input": expected["input"],
+                            "intel": decode_fp_exceptions(expected["fp_flags"]),
+                            "target": decode_fp_exceptions(actual["fp_flags"]),
+                        }
+                    detail["fp_exceptions"] = delta
+                    case["fp_exceptions"] += 1
+                    case["flags_only"] += int(not different)
+                detail["return_bytes_differ"] = different
+                outcome = "mismatch" if different or delta else "match"
             counts[outcome] += 1
-            cases[expected["name"]][outcome] += 1
+            case[outcome] += 1
             if outcome != "match":
                 yield {"schema_version": 1, "name": expected["name"], "input_id": expected["input_id"],
                        "outcome": outcome, "input": {"name": expected["name"], "input": expected["input"], "rounding": expected["rounding"]},
-                       "intel": expected, "target": actual}
+                       "intel": expected, "target": actual, **detail}
     count, length, digest = write_jsonl(directory / "differences.jsonl", differences())
     outcome = "not_comparable" if counts["not_comparable"] else "mismatch" if counts["mismatch"] else "pass"
     summary = {"schema_version": 1, "artifact_type": "equilane.extended-comparison", "complete": True,
-               "backend": intel["implementation_backend"], "scope": intel.get("scope", _SCOPE), "comparison": "bit_exact_return_bytes",
-               "fp_flags": "recorded_diagnostics_not_verdict", "status": outcome, "outcome": outcome, "target": target["runner"],
+               "backend": intel["implementation_backend"], "scope": _comparison_scope(intel["implementation_backend"]),
+               "comparison": "bit_exact_return_bytes_and_fp_exceptions",
+               "return_mismatched_inputs": counts["return_bytes"], "fp_exceptions": vars(flags),
+               "fp_flags": "compared", "status": outcome, "outcome": outcome, "target": target["runner"],
                "physical_hardware_evidence": False, "record_count": len(left), "matched_inputs": counts["match"],
                "mismatched_inputs": counts["mismatch"], "not_comparable_inputs": counts["not_comparable"],
                "candidate_count": len(cases), "intel_executed_candidates": intel["executed_candidates"],
@@ -631,34 +687,17 @@ def compare_extended_artifacts(intel_manifest, target_manifest, output):
                "source_identity": intel["source_identity"], "input_sha256": intel["input_sha256"],
                "intel_manifest_sha256": sha256_file(intel_path), "target_manifest_sha256": sha256_file(target_path),
                "differences": {"file": "differences.jsonl", "record_count": count, "byte_length": length, "sha256": digest},
-               "cases": [{"name": name, "matched": values["match"], "mismatched": values["mismatch"], "not_comparable": values["not_comparable"]}
+               "cases": [{"name": name, "matched": values["match"], "mismatched": values["mismatch"],
+                          "return_mismatched": values["return_bytes"], "flags_only": values["flags_only"],
+                          "fp_mismatched": values["fp_exceptions"], "not_comparable": values["not_comparable"]}
                          for name, values in sorted(cases.items())]}
-    _comparison_html(directory, summary)
+    comparison_html(directory, summary, examples)
     atomic_write(directory / "summary.json", dump_bytes(summary, newline=True))
     return {"summary": str(directory / "summary.json"), "showcase_report": str(directory / "showcase.html"),
             "record_count": len(left), "matched_inputs": counts["match"], "mismatched_inputs": counts["mismatch"],
+            "return_mismatched_inputs": counts["return_bytes"], "fp_exceptions": vars(flags),
             "not_comparable_inputs": counts["not_comparable"], "status": outcome,
             "exit_code": 2 if counts["not_comparable"] else 1 if counts["mismatch"] else 0}
-
-
-def _comparison_html(directory, summary):
-    rows = "".join("<tr>" + "".join(f"<td>{escape(str(row[key]))}</td>" for key in ("name", "matched", "mismatched", "not_comparable")) + "</tr>"
-                   for row in summary["cases"])
-    for language in ("ja", "en"):
-        label = summary["backend"]
-        title = f"EquiLane · {label} 拡張バックエンドの比較" if language == "ja" else f"EquiLane · {label} extended backend comparison"
-        intro = ("Intel の実命令と移植実装の戻り値をビット単位で比較します。未対応 CPU・コンパイル失敗・実行失敗は比較不能です。登録件数は検証済み件数を意味しません。"
-                 if language == "ja" else summary.get("scope", _SCOPE))
-        labels = ("一致", "不一致", "比較不能") if language == "ja" else ("Matched", "Mismatched", "Not comparable")
-        html = f'''<!doctype html><html lang="{language}"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{title}</title>
-<style>body{{max-width:1100px;margin:2rem auto;padding:1rem;font:16px/1.7 system-ui}}table{{border-collapse:collapse;width:100%}}td,th{{border:1px solid #ddd;padding:.5rem;overflow-wrap:anywhere}}a{{color:#70538f}}</style>
-<nav><a href="showcase.html">Japanese</a> / <a href="showcase.en.html">English</a></nav><h1>{title}</h1><p>{intro}</p>
-<p>Status: {escape(summary['status'])} / {escape(summary['target'])}</p><p>{labels[0]}: {summary['matched_inputs']:,} / {labels[1]}: {summary['mismatched_inputs']:,} / {labels[2]}: {summary['not_comparable_inputs']:,}</p>
-<p><a href="differences.jsonl">All differing or noncomparable records (JSONL)</a> · <a href="summary.json">Summary JSON</a></p>
-<p>Comparison: exact return bytes. FP flags are recorded separately. Physical hardware evidence is not implied.</p>
-<table><thead><tr><th>Intrinsic</th><th>{labels[0]}</th><th>{labels[1]}</th><th>{labels[2]}</th></tr></thead><tbody>{rows}</tbody></table></html>'''
-        name = "showcase.html" if language == "ja" else "showcase.en.html"
-        atomic_write(directory / name, html.encode())
 
 
 if __name__ == "__main__":

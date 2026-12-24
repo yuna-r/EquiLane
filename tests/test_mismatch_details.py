@@ -93,6 +93,15 @@ class BitDecodeTests(unittest.TestCase):
 
 
 class LaneDifferenceTests(unittest.TestCase):
+    def test_missing_exception_does_not_shift_the_remaining_flags(self):
+        row = {"expected": {"fp_exceptions": ["invalid", "underflow", "inexact"]},
+               "actual": {"fp_exceptions": ["invalid", "inexact"]}}
+        delta, = lane_diff(row)
+        self.assertEqual((delta["path"], delta["expected"]), ("fp_exceptions[1]", "underflow"))
+        extra, = lane_diff({"expected": row["actual"], "actual": row["expected"]})
+        self.assertEqual((extra["path"], extra["actual"]), ("fp_exceptions[1]", "underflow"))
+
+
     def test_nan_sign_difference_identifies_only_the_sign_bit(self):
         lane = lane_diff(finding())[0]
         self.assertEqual(lane["xor"], "0x80000000")

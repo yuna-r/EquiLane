@@ -120,18 +120,26 @@ class ExceptionCounts:
         baseline = intel["observed"].get("fp_exceptions")
         if baseline is None:  # validated records omit flags for non-observing cases
             return
-        self.compared_inputs += 1
-        actual = target["observed"]["fp_exceptions"]
-        if baseline == actual:
-            return
-        self.mismatched_inputs += 1
         # Section 15.1 gives every other difference priority over flags.
-        if comparison.first_difference and comparison.first_difference["kind"] == "fp_exceptions":
+        first = comparison.first_difference
+        self.observe_flags(baseline, target["observed"]["fp_exceptions"],
+                           other_difference=bool(first and first["kind"] != "fp_exceptions"))
+
+    def observe_flags(self, baseline: list[str], actual: list[str], *, other_difference: bool) -> dict | None:
+        """Count each differing input once and each missing or extra flag separately."""
+        self.compared_inputs += 1
+        if baseline == actual:
+            return None
+        self.mismatched_inputs += 1
+        if not other_difference:
             self.flags_only_inputs += 1
-        for flag in set(baseline) - set(actual):
+        missing = [flag for flag in baseline if flag not in actual]
+        extra = [flag for flag in actual if flag not in baseline]
+        for flag in missing:
             self.missing[flag] += 1
-        for flag in set(actual) - set(baseline):
+        for flag in extra:
             self.extra[flag] += 1
+        return {"missing": missing, "extra": extra}
 
     def summary_fields(self) -> dict:
         return {"fp_exceptions": vars(self).copy()} if self.compared_inputs else {}

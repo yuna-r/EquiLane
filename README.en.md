@@ -30,7 +30,8 @@ Intel results come from actual intrinsics after their CPU-feature guards pass.
 Return bytes were compared for the 17,540 inputs executable on both Intel and each target.
 The recorded raw differences are 1,008 for ARM64, 981 for OpenPOWER, and 1,735 for RISC-V64.
 Approximate reciprocal/rsqrt error bounds and undefined upper bits in widening casts still require
-evaluation under each API's specification. Floating-point exception flags are recorded separately as diagnostics.
+evaluation under each API's specification. The saved report recorded floating-point flags as diagnostics.
+The current extended comparison includes them in the verdict.
 Execution completion and specification conformance are separate results.
 
 [Read the execution report in your browser](https://yuna-r.github.io/EquiLane/extended/index.en.html) · [Japanese](https://yuna-r.github.io/EquiLane/extended/)
@@ -40,8 +41,41 @@ The [saved HTML](reports/extended-1895/index.en.html) and [measured summary JSON
 
 After switching to Docker VMM, the same Ubuntu environment still exposed no AVX-512 support, and an unguarded AVX-512 instruction raised SIGILL. `QEMU_CPU=max` made no difference. The limitation is in the current x86 emulation environment. [Diagnostic measurements](documentation/intel-cpu-diagnosis.json) are retained.
 
-Support for all 7,126 Guide names remains incomplete. Other development, including masked, FP16,
-and AMX work, remains paused. The [checkpoint status](documentation/pause-status.json) records completed and remaining work.
+## Extended suites and floating-point exceptions
+
+`extended-compare` and `extended-report` compare every return byte and five floating-point exceptions
+(invalid operation, division by zero, overflow, underflow and inexact) for each input with two `ok` observations.
+A flag difference alone fails the comparison. An input with both kinds of differences counts once.
+
+Re-evaluating the saved observations above yields the following counts for the 17,540 comparable inputs per port.
+Freshly generated vectors for unmasked AVX division also exercise each exception, exact results and combined flags.
+
+| Port | Return bytes differ | Flags alone differ | Total mismatched inputs |
+|---|---:|---:|---:|
+| ARM64 | 1,008 | 560 | 1,568 |
+| OpenPOWER | 981 | 561 | 1,542 |
+| RISC-V64 | 1,735 | 435 | 2,170 |
+
+Run these suites separately from `all`. Choose a fresh directory for each run to retain previous results.
+
+```sh
+./docker/run.sh masked artifacts/masked
+./docker/run.sh fp16 artifacts/fp16
+./docker/run.sh amx artifacts/amx
+EQUILANE_EXTENDED_COUNT=8 ./docker/extended.sh artifacts/avx-fp \
+  --name _mm256_div_ps --name _mm256_div_pd --name _mm256_ceil_ps
+```
+
+- **Masked (233 candidates) and FP16 (117)** default to 32 inputs each. Independent checks cover inactive lanes against the original merge source or zero, and unexpected flags with all lanes disabled. Three-port agreement is reported separately, even when Intel AVX-512 instructions are unavailable.
+- **AMX (27 operations)** compares configuration, tiles and memory between C and Python on each platform, then compares portable C outputs across all four. Native Intel AMX remains unverified.
+- **Reports** are available in the output directory as `index.en.html` (English) and `index.html` (Japanese). Select a SIMD port to search intrinsics. Expand an FP difference count to see the first affected input and both sets of flags.
+- **Rebuild the reports** with `equilane extended-report --input artifacts/masked` or `equilane amx-report --input artifacts/amx`. These commands recheck the original inputs, results and build evidence.
+- **Exit codes** are 0 for agreement, 1 for a difference and 2 for unavailable comparisons or incomplete evidence. An AMX exit code of 0 covers portable parity only.
+
+In the SIMD `compare-<role>/summary.json`, inspect `return_mismatched_inputs` and `fp_exceptions`.
+The latter contains `flags_only_inputs` and per-flag `missing` and `extra` counts relative to Intel.
+Individual differences are retained in `differences.jsonl`. Coverage of all 7,126 Guide names remains incomplete.
+The [earlier checkpoint](documentation/pause-status.json) describes the historical state.
 
 ## Compare all four environments
 

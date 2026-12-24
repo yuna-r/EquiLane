@@ -730,27 +730,48 @@ def _mismatch_report(args: argparse.Namespace) -> int:
     return EXIT_MATCH
 
 
+def _run_extension(function, *args, **kwargs) -> int:
+    """Keep validation failures distinct from observed differences in every backend."""
+    try:
+        result = function(*args, **kwargs)
+    except (KeyError, ValueError) as exc:
+        raise ValidationError(f"invalid extension request or artifact: {exc}") from exc
+    except RuntimeError as exc:
+        raise RunnerError(str(exc)) from exc
+    _print(result)
+    return result["exit_code"]
+
+
+def _amx_check(args: argparse.Namespace) -> int:
+    from .amx import run_check
+    return _run_extension(run_check, args.output, compiler=args.compiler, jobs=args.jobs)
+
+
+def _amx_report(args: argparse.Namespace) -> int:
+    from .amx_report import write_report
+    return _run_extension(write_report, args.input)
+
+
 def _extended_generate(args: argparse.Namespace) -> int:
     from .extended import generate_extended_artifact
-    result = generate_extended_artifact(args.catalog, args.output, names=args.name,
-                                       count_per_case=args.count_per_case, seed=args.seed)
-    _print(result)
-    return int(result.get("exit_code", 0))
+    return _run_extension(generate_extended_artifact, args.catalog, args.output, names=args.name,
+                          count_per_case=args.count_per_case, seed=args.seed)
 
 
 def _extended_run(args: argparse.Namespace) -> int:
     from .extended import run_extended_native
-    result = run_extended_native(args.input, args.output, role=args.role,
-                                 compiler=args.compiler, timeout=args.timeout)
-    _print(result)
-    return int(result.get("exit_code", 0))
+    return _run_extension(run_extended_native, args.input, args.output, role=args.role,
+                          compiler=args.compiler, timeout=args.timeout)
 
 
 def _extended_compare(args: argparse.Namespace) -> int:
     from .extended import compare_extended_artifacts
-    result = compare_extended_artifacts(args.intel, args.target, args.output)
-    _print(result)
-    return int(result.get("exit_code", 0))
+    return _run_extension(compare_extended_artifacts, args.intel, args.target, args.output)
+
+
+def _extended_report(args: argparse.Namespace) -> int:
+    from .extended_report import write_report
+    return _run_extension(write_report, args.input)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -759,6 +780,16 @@ def _parser() -> argparse.ArgumentParser:
         description=f"{NAME} — {DESCRIPTION}",
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
+
+    from .amx import add_check_arguments
+
+    amx_check = subcommands.add_parser("amx-check", help="compare portable C and Python AMX state and buffers")
+    add_check_arguments(amx_check, _parse_jobs)
+    amx_check.set_defaults(handler=_amx_check)
+
+    amx_report = subcommands.add_parser("amx-report", help="verify portable AMX checks across four Linux architectures")
+    amx_report.add_argument("--input", type=Path, required=True, help="directory containing native/<role>/summary.json")
+    amx_report.set_defaults(handler=_amx_report)
 
     extended_generate = subcommands.add_parser("extended-generate", help="generate shared inputs for expanded SIMD APIs")
     extended_generate.add_argument("--catalog", type=Path, default=Path("contracts/simde-pure-values.json"))
@@ -781,6 +812,10 @@ def _parser() -> argparse.ArgumentParser:
     extended_compare.add_argument("--target", type=Path, required=True)
     extended_compare.add_argument("--output", type=Path, required=True)
     extended_compare.set_defaults(handler=_extended_compare)
+
+    extended_report = subcommands.add_parser("extended-report", help="verify four extended runs and compare bytes and FP flags")
+    extended_report.add_argument("--input", type=Path, required=True, help="directory containing vectors and native/<role>")
+    extended_report.set_defaults(handler=_extended_report)
 
     dashboard = subcommands.add_parser("serve", help="serve the local report dashboard")
     dashboard.add_argument("--project", type=Path, help="suite project file")

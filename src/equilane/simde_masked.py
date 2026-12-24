@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from .simde_codegen import (ABI_VERSION, ROOT, STATUS, VENDOR, _digest, _intel_features,
+from .simde_codegen import (ABI_VERSION, FEATURES, ROOT, STATUS, VENDOR, _digest, _intel_features,
                             _type, alias_index, fp_wrapper_source, read_guide, verify_vendor)
 
 
@@ -21,6 +21,18 @@ OPERATIONS = {
 }
 ELEMENTS = {"FP32": 32, "FP64": 64, **{f"{sign}I{bits}": bits
             for sign in ("S", "U") for bits in (8, 16, 32, 64)}}
+
+
+def _inactive_operand_bits(operation: str, lane_bits: int, arity: int) -> list[str]:
+    """Select exact, exception-free inputs for lanes discarded after the SIMDe call."""
+    words = [0] * arity
+    if operation in {"div", "rcp14", "rsqrt14", "getexp"}:
+        # 0 / 0 would raise invalid, and taking the reciprocal of 0 can raise
+        # divide-by-zero. Use 1.0 for the divisor or unary operand instead.
+        if lane_bits not in (32, 64) or arity != (2 if operation == "div" else 1):
+            raise ValueError("invalid masked floating-point signature")
+        words[-1] = 0x3F800000 if lane_bits == 32 else 0x3FF0000000000000
+    return [f"0x{word:0{lane_bits // 4}x}" for word in words]
 
 
 def build_catalog(archive: str | Path, *, vendor: str | Path = VENDOR) -> dict[str, Any]:
@@ -113,13 +125,6 @@ def build_catalog(archive: str | Path, *, vendor: str | Path = VENDOR) -> dict[s
                               "element_type": parameter.get("etype"), "offset": offset})
             offset += value["byte_length"]
         base_indices = [indices[p.get("varname")] for p in base_parameters]
-        neutral = [0] * len(base_indices)
-        if element.startswith("FP"):
-            one = 0x3F800000 if lane_bits == 32 else 0x3FF0000000000000
-            if operation == "div":
-                neutral[1] = one
-            elif operation in {"rcp14", "rsqrt14", "getexp"}:
-                neutral[0] = one
         accepted.append({
             "ordinal": len(accepted), "name": name, "base_name": base_name,
             "operation": operation, "simde_header": alias["header"],
@@ -130,7 +135,7 @@ def build_catalog(archive: str | Path, *, vendor: str | Path = VENDOR) -> dict[s
             "lane_count": lane_count, "mask_argument_index": masks[0],
             "base_argument_indices": base_indices, "merge_argument_index": merge_index,
             "mask_mode": "zero" if zero_mask else "merge",
-            "inactive_operand_bits": [f"0x{value:0{lane_bits // 4}x}" for value in neutral],
+            "inactive_operand_bits": _inactive_operand_bits(operation, lane_bits, len(base_indices)),
             "guide_operation_sha256": _digest(operation_text.encode()),
             "status": "generated_adapter_not_conformance_evidence",
         })
@@ -145,6 +150,65 @@ def build_catalog(archive: str | Path, *, vendor: str | Path = VENDOR) -> dict[s
         "excluded": {reason: {"count": len(names), "names": names} for reason, names in sorted(excluded.items())},
         "intrinsics": accepted,
     }
+
+
+def _validate_packed_layout(record: dict[str, Any]) -> None:
+    """Bind the byte layout and mask policy to the public intrinsic and vendor alias."""
+    match = re.fullmatch(r"_mm(256|512)?_(maskz?)_([a-z0-9]+)_(ps|pd|ep[iu](8|16|32|64))", record["name"])
+    if not match:
+        raise ValueError("invalid masked name")
+    width, mask, operation, suffix, integer_bits = match.groups()
+    if (operation not in OPERATIONS or record["operation"] != operation
+            or record["base_name"] != record["name"].replace(f"_{mask}_", "_")):
+        raise ValueError("invalid masked base operation")
+    vector_bits = int(width or 128)
+    lane_bits = int(integer_bits) if integer_bits else (32 if suffix == "ps" else 64)
+    lanes = vector_bits // lane_bits
+    vector_suffix = {"ps": "", "pd": "d"}.get(suffix, "i")
+    vector_type = _type(f"__m{vector_bits}{vector_suffix}")
+    if (record["return"] != vector_type or record["output_byte_length"] != vector_bits // 8
+            or record["lane_bits"] != lane_bits or record["lane_count"] != lanes):
+        raise ValueError("invalid masked lane shape")
+
+    # maskz(k, a, ...) always zeroes. mask(src, k, a, ...) merges from
+    # src, while three-input mask(a, k, b, c) also uses a as operand 0.
+    zero = mask == "maskz"
+    mask_index = 0 if zero else 1
+    operands = list(record["base_alias_parameters"])
+    if operation in {"sllv", "srlv", "srav"}:
+        operands = ["a", "count"]  # The Guide calls SIMDe's second parameter "count".
+    names = operands.copy()
+    if not zero and len(operands) < 3:
+        names.insert(0, "src")
+    names.insert(mask_index, "k")
+    if [argument.get("name") for argument in record["arguments"]] != names:
+        raise ValueError("invalid masked argument order")
+    merge_index = record["merge_argument_index"]
+    if (record["mask_mode"] != ("zero" if zero else "merge")
+            or type(record["mask_argument_index"]) is not int or record["mask_argument_index"] != mask_index
+            or (zero and merge_index is not None)
+            or (not zero and (type(merge_index) is not int or merge_index != 0))):
+        raise ValueError("invalid mask mode or merge source")
+    indices = [names.index(name) for name in operands]
+    if record["base_argument_indices"] != indices or any(type(i) is not int for i in record["base_argument_indices"]):
+        raise ValueError("invalid masked argument mapping")
+    if record["inactive_operand_bits"] != _inactive_operand_bits(operation, lane_bits, len(operands)):
+        raise ValueError("unsafe inactive-lane neutralization")
+
+    offset = 0
+    for argument in record["arguments"]:
+        if argument["name"] == "k":
+            expected = _type(f"__mmask{max(8, lanes)}")
+            elements = {"MASK"}
+        else:
+            expected = vector_type
+            elements = {f"SI{lane_bits}", f"UI{lane_bits}"} if integer_bits else {f"FP{lane_bits}"}
+        if (any(argument.get(k) != v for k, v in expected.items()) or argument["element_type"] not in elements
+                or type(argument["offset"]) is not int or argument["offset"] != offset):
+            raise ValueError("invalid masked argument type or offset")
+        offset += expected["byte_length"]
+    if offset != record["input_byte_length"]:
+        raise ValueError("invalid masked input length")
 
 
 def validate_catalog(catalog: dict[str, Any], *, vendor: str | Path = VENDOR) -> dict[str, str]:
@@ -166,58 +230,14 @@ def validate_catalog(catalog: dict[str, Any], *, vendor: str | Path = VENDOR) ->
         if type(record["ordinal"]) is not int or record["ordinal"] != ordinal or record["name"] in names:
             raise ValueError("invalid masked ordinal or duplicate name")
         names.add(record["name"])
-        if not re.fullmatch(r"_mm(?:256|512)?_maskz?_[a-z0-9_]+", record["name"]):
-            raise ValueError("invalid masked name")
-        if record["operation"] not in OPERATIONS or record["base_name"] != re.sub(r"_maskz?_", "_", record["name"]):
-            raise ValueError("invalid masked base operation")
         alias = {"header": record["simde_header"], "parameters": record["base_alias_parameters"],
                  "body": record["base_alias_body"]}
         if not any(all(value.get(k) == v for k, v in alias.items()) for value in aliases.get(record["base_name"], [])):
             raise ValueError("masked base alias differs from vendor source")
-        offset = 0
-        for argument in record["arguments"]:
-            expected = _type(argument["guide_type"])
-            if expected is None or any(argument.get(k) != v for k, v in expected.items()) or argument["offset"] != offset:
-                raise ValueError("invalid masked argument type or offset")
-            offset += expected["byte_length"]
-        if offset != record["input_byte_length"] or record["return"] != _type(record["return"]["guide_type"]):
-            raise ValueError("invalid masked input or return layout")
-        if record["return"]["byte_length"] != record["output_byte_length"] or record["lane_bits"] * record["lane_count"] != 8 * record["output_byte_length"]:
-            raise ValueError("invalid masked lane shape")
-        if record["intel_target_features"] != _intel_features(record["name"], record["cpuid"]):
+        _validate_packed_layout(record)
+        if (not record["cpuid"] or any(label not in FEATURES for label in record["cpuid"])
+                or record["intel_target_features"] != _intel_features(record["name"], record["cpuid"])):
             raise ValueError("masked Intel features changed")
-        if record["mask_mode"] not in {"merge", "zero"} or len(record["inactive_operand_bits"]) != len(record["base_argument_indices"]):
-            raise ValueError("invalid mask or neutralization policy")
-        if (record["mask_mode"] == "zero") != ("_maskz_" in record["name"]):
-            raise ValueError("mask mode does not match intrinsic")
-        if record["lane_bits"] not in (8, 16, 32, 64) or not 1 <= record["lane_count"] <= 64:
-            raise ValueError("invalid packed lane dimensions")
-        for index in record["base_argument_indices"]:
-            if type(index) is not int or not 0 <= index < len(record["arguments"]):
-                raise ValueError("invalid masked argument mapping")
-            argument = record["arguments"][index]
-            if argument["kind"] != "vector" or argument["byte_length"] != record["output_byte_length"] or ELEMENTS.get(argument["element_type"]) != record["lane_bits"]:
-                raise ValueError("nonuniform masked base input")
-        neutral = [0] * len(record["base_argument_indices"])
-        floating = not record["return"]["guide_type"].endswith("i")
-        if floating:
-            one = 0x3F800000 if record["lane_bits"] == 32 else 0x3FF0000000000000
-            if record["operation"] == "div":
-                neutral[1] = one
-            elif record["operation"] in {"rcp14", "rsqrt14", "getexp"}:
-                neutral[0] = one
-        if record["inactive_operand_bits"] != [f"0x{value:0{record['lane_bits'] // 4}x}" for value in neutral]:
-            raise ValueError("unsafe inactive-lane neutralization")
-        if type(record["mask_argument_index"]) is not int or not 0 <= record["mask_argument_index"] < len(record["arguments"]):
-            raise ValueError("invalid mask argument")
-        mask = record["arguments"][record["mask_argument_index"]]
-        if mask["kind"] != "mask" or 8 * mask["byte_length"] < record["lane_count"]:
-            raise ValueError("invalid mask width")
-        if record["mask_mode"] == "merge":
-            if type(record["merge_argument_index"]) is not int or not 0 <= record["merge_argument_index"] < len(record["arguments"]):
-                raise ValueError("invalid merge source index")
-            if record["arguments"][record["merge_argument_index"]]["guide_type"] != record["return"]["guide_type"]:
-                raise ValueError("invalid merge source")
     return {"catalog_sha256": _digest(json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode()),
             "vendor_header_tree_sha256": identity["header_tree_sha256"],
             "vendor_provenance_sha256": identity["provenance_sha256"]}

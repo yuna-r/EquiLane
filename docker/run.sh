@@ -4,9 +4,12 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 action=${1:-all}
 case "$action" in
+    masked|fp16|amx)
+        shift
+        exec "$root/docker/extended.sh" --backend "$action" "$@" ;;
     all|verify|compat|wrappers|intel|openpower|arm|riscv|compare|report) ;;
     -h|--help)
-        echo "Usage: $0 [all|verify|compat|wrappers|intel|openpower|arm|riscv|compare|report] [output-directory]"
+        echo "Usage: $0 [all|verify|compat|masked|fp16|amx|wrappers|intel|openpower|arm|riscv|compare|report] [output-directory]"
         exit 0 ;;
     *) echo "Unknown action: $action" >&2; exit 2 ;;
 esac

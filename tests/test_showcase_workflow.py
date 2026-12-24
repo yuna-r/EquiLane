@@ -128,6 +128,20 @@ class ShowcaseWorkflowTests(unittest.TestCase):
         self.assertIn("独立したモデル検証または品質ゲートに失敗があります", html)
         self.assertIn("QUALITY CHECK FAILED", html)
 
+    def test_fp_totals_and_missing_flags_are_visible_without_detail_records(self):
+        from equilane.i18n import translate_html
+        from equilane.records import FP_EXCEPTION_ORDER
+
+        empty = dict.fromkeys(FP_EXCEPTION_ORDER, 0)
+        flags = {"compared_inputs": 24, "mismatched_inputs": 1, "flags_only_inputs": 1,
+                 "missing": dict(empty, underflow=1), "extra": empty}
+        html = self.render(changes={"fp_exceptions": flags, "native_findings": []})
+        self.assertIn("例外のみ異なる入力 <b>1</b>", html)
+        self.assertIn("<code>underflow</code></th><td>1</td><td>0</td>", html)
+        self.assertIn("Inputs compared <b>24</b>", translate_html(html, language="en", strict=True))
+        self.assertNotIn('id="fp-exceptions"', self.render())
+        self.assertNotIn('id="fp-exceptions"', self.render(changes={"fp_exceptions": {"compared_inputs": None}}))
+
     def test_native_details_keep_saved_intel_bits_target_bits_memory_and_flags(self):
         record = {"case_id": "sse2.add.f64x2.default", "input_id": "a" * 64,
                   "environment": {"rounding": "nearest_even", "fp_mode": "ieee"},

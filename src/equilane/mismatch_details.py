@@ -273,6 +273,16 @@ def lane_diff(row: Any) -> list[dict[str, Any]]:
                 walk(lhs.get(key, _MISSING), rhs.get(key, _MISSING), f"{path}.{key}" if path else str(key))
         elif isinstance(left, list) or isinstance(right, list):
             a, b = left if isinstance(left, list) else [], right if isinstance(right, list) else []
+            if path.rsplit(".", 1)[-1] == "fp_exceptions":
+                # Flag positions shift when an earlier exception is absent.
+                # Keep the index in the list where that flag was observed.
+                for index, flag in enumerate(a):
+                    if flag not in b:
+                        results.append(_lane(f"{path}[{index}]", flag, _MISSING, None, None))
+                for index, flag in enumerate(b):
+                    if flag not in a:
+                        results.append(_lane(f"{path}[{index}]", _MISSING, flag, None, None))
+                return
             for index in range(max(len(a), len(b))):
                 walk(a[index] if index < len(a) else _MISSING, b[index] if index < len(b) else _MISSING, f"{path}[{index}]")
         elif left != right:

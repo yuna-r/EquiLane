@@ -35,7 +35,7 @@ from .canonical import (
 from .cases import CaseRegistry
 from .errors import RunnerError, UnsupportedError, ValidationError
 from .isa import ISARegistry
-from .records import FP_EXCEPTION_ORDER, validate_result_record
+from .records import FP_EXCEPTION_ORDER, decode_fp_exceptions, validate_result_record
 from .targets import FP_CONTROL_KEYS, TARGETS
 
 
@@ -314,9 +314,10 @@ def _call(function, case, record, role):
         if any(a["type"]=="pointer" for a in case.signature["arguments"]):
             observed["buffers"]=loads(effects.raw[:output.effects_size])
         if case.environment["observe_fp_exceptions"]:
-            if output.normalized_fp_exceptions & ~31: raise RunnerError("unknown ABI FP exception bit")
-            observed["fp_exceptions"]=[name for i,name in enumerate(FP_EXCEPTION_ORDER)
-                                       if output.normalized_fp_exceptions&(1<<i)]
+            try:
+                observed["fp_exceptions"] = decode_fp_exceptions(output.normalized_fp_exceptions)
+            except ValueError as exc:
+                raise RunnerError(str(exc)) from exc
         result={"schema_version":1,"case_id":record["case_id"],"input_id":record["input_id"],
                 "runner":role,"duration_ns":elapsed,"status":"ok","observed":observed}
     result["duration_ns"]=elapsed
